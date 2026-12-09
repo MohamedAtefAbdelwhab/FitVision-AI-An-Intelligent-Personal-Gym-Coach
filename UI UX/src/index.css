@@ -1,0 +1,54 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Outfit:wght@400;500;600;700;800&display=swap');
+@import 'tailwindcss';
+
+@theme {
+  --font-sans: 'Inter', sans-serif;
+  --font-display: 'Outfit', sans-serif;
+  --color-base: #090811;
+  --color-shell: #100d1a;
+  --color-card: #151122;
+  --color-raised: #211a35;
+  --color-stroke: #302641;
+  --color-muted: #b5aac7;
+  --color-accent: #c4a5ff;
+  --color-lime: #a3e635;
+  --color-warning: #fb923c;
+  --color-danger: #f87171;
+  --color-violet-deep: #7431dc;
+}
+
+@layer base {
+  html {
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+  body {
+    background: var(--color-base);
+    color: #faf8ff;
+    font-size: 14px;
+    color-scheme: dark;
+  }
+  button:not(:disabled), select {
+    cursor: pointer;
+  }
+  ::selection {
+    background: #7431dc;
+    color: white;
+  }
+
+  :where(a, button, input, select, textarea, summary, [role='button'], [role='tab']):focus-visible {
+    outline: 2px solid currentColor;
+    outline-offset: 2px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      scroll-behavior: auto !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
+}
