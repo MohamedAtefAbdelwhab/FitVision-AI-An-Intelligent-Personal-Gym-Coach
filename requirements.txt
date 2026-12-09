@@ -1,0 +1,4 @@
+# Core dependencies for the FitVision AI exercise coaches.
+opencv-python
+mediapipe>=0.10.31
+numpy
