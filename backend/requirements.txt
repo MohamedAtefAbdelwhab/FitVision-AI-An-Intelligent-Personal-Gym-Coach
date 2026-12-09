@@ -1,0 +1,13 @@
+# Purpose: list Python runtime dependencies for the FastAPI API, PostgreSQL ORM, CV, and AI integrations.
+fastapi
+uvicorn[standard]
+pydantic-settings
+sqlalchemy
+psycopg[binary]
+alembic
+python-multipart
+argon2-cffi
+google-genai
+opencv-python-headless
+mediapipe
+numpy

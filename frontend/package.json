@@ -1,0 +1,22 @@
+{
+  "name": "fitvision-frontend",
+  "private": true,
+  "version": "0.1.0",
+  "_purpose": "React/Vite frontend for the FitVision web application; comments are not valid JSON, so purpose is recorded as a package metadata field.",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@vitejs/plugin-react": "latest",
+    "vite": "latest",
+    "react": "latest",
+    "react-dom": "latest",
+    "react-router-dom": "latest",
+    "tailwindcss": "latest",
+    "@tailwindcss/vite": "latest"
+  },
+  "devDependencies": {}
+}
