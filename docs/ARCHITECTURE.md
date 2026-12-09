@@ -20,11 +20,15 @@ Pending exercise slots: `tricep/` and `push_up/`. The team has confirmed these t
 
 ## Processing flow
 
-React sends a single-exercise video upload to FastAPI. FastAPI validates ownership and input, stores a temporary file, creates an analysis and job record, and returns `202`. A separate worker command in the same backend package claims jobs from PostgreSQL. It calls the selected exercise adapter, stores the native result details and normalized summary, removes the temporary video, then generates a grounded text report via Gemini. TTS is an optional provider integration. Frontend polls analysis status and reads the saved report.
+React sends a single-exercise video upload to FastAPI. FastAPI validates ownership and input, stores a temporary file, creates an analysis and job record, and returns `202`. A separate worker command in the same backend package claims jobs from PostgreSQL. It calls the selected exercise adapter, stores the native result details and normalized summary, removes the temporary video, then generates a grounded Egyptian Arabic text report via Gemini. The backend can send that text to Gemini TTS to synthesize report audio; this does not require a separate speech vendor for the MVP. Store the audio privately and expose it through an authenticated playback endpoint. Confirm Egyptian dialect quality with sample reports before locking voice settings. If TTS fails, keep the text report available. Frontend polls analysis status and reads the saved report/audio.
 
 ## Security boundaries
 
 All private API queries are scoped to the authenticated user. Gemini is called by the backend and only receives compact CV facts or user-authorized history summaries. The model has no SQL connection. Secrets remain in backend environment variables. Uploads are temporary and never served publicly.
+
+## AI report and speech
+
+Gemini explains only the stored CV findings; it cannot add repetitions, scores, or mistakes. Keep the factual CV payload separate from generated explanation. Gemini TTS speaks the saved report text; audio generation does not re-analyze the exercise video. TTS language support includes Arabic (Egypt), but dialect pronunciation must be checked with actual samples before final acceptance.
 
 ## Database model direction
 
