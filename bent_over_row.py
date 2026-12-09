@@ -1,4 +1,3 @@
-VIDEO_PATH=r"D:\Downoad\Bent Over Dumbbell Row.mp4"
 from pathlib import Path
 print(repr(VIDEO_PATH))
 print(Path(VIDEO_PATH).is_file())
