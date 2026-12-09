@@ -1,6 +1,6 @@
 # FitVision architecture implementation notes
 
-Purpose: this document describes how the scaffold maps the approved architecture to source folders and where remaining exercise code belongs.
+Purpose: describe the approved application architecture, current CV source locations, and integration boundaries.
 
 ## Exercise inventory
 
@@ -14,7 +14,7 @@ Known source implementations:
 | Dumbbell Shoulder Press | `shoulder/coach.py`, `pose.py`, `main.py` on `main` | `backend/app/cv/exercises/shoulder_press/` |
 | Bent-Over Dumbbell Row | `bent_over_row.py` on `mohamed/bent-over-row` | `backend/app/cv/exercises/bent_over_row/legacy.py` |
 
-The `mohamed/bent-over-row` branch has its own small tree, so import the file through review; do not use it as a replacement for `main`. The source scripts are not copied into this scaffold yet. Add them unchanged first, then add a narrow adapter. Several are interactive scripts: adapt input paths and headless execution without replacing their evaluation/scoring rules.
+The five source implementations have been moved into their destination folders on `main`; the Bent-Over Row source came from `mohamed/bent-over-row`. Do not replace their scoring rules with a generic algorithm. Several scripts are interactive; the CV integration owner should add a narrow file-input/headless seam and map the original result to the common envelope. Keep each exercise's specific breakdown intact.
 
 Pending exercise slots: `tricep/` and `push_up/`. The team has confirmed these two names. The existing inventory contains both Lateral Raise and Shoulder Press as separate movements, so confirm the final catalog count if the seven-exercise limit is strict.
 
@@ -29,3 +29,7 @@ All private API queries are scoped to the authenticated user. Gemini is called b
 ## Database model direction
 
 Use SQLAlchemy models and migrations for users, exercises, analyses, jobs, rep details, reports, audio metadata, and assistant conversations. Keep frequently queried totals in typed columns; use JSONB only for exercise-specific breakdowns. Dashboard statistics are computed from stored records.
+
+## Team ownership
+
+See [`TEAM_WORK_SPLIT.md`](TEAM_WORK_SPLIT.md) for the seven-person ownership plan. Nour owns Figma, the visual design system, colors, and responsive design; Hassan implements feature pages from that design; Sayed handles final frontend assembly and API integration.
