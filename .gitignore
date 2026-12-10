@@ -1,0 +1,13 @@
+# Purpose: prevent API keys, local environments, dependencies, and generated files from entering Git.
+.env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+.venv/
+venv/
+node_modules/
+dist/
+__pycache__/
+*.py[cod]
