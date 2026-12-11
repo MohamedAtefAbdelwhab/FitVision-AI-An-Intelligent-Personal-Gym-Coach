@@ -1,9 +1,29 @@
-"""Purpose: call bent_over_row.py with the uploaded file and preserve its native scoring output."""
+"""Purpose: run the original Bent-Over Row coach headless; scoring stays in legacy.py."""
+import os
+import runpy
 from pathlib import Path
 from typing import Any
-from app.cv.contracts import ExerciseResult
 
-class BentOverRowAdapter:
+from app.cv.base import BaseAdapter
+from app.cv.notebook import stub_notebook_libraries
+
+class BentOverRowAdapter(BaseAdapter):
     exercise_key = "bent_over_row"
-    def analyze(self, video_path: Path, options: dict[str, Any] | None = None) -> ExerciseResult:
-        raise NotImplementedError("Remove local path/prompt behavior in a narrow integration seam, then map the native report.")
+    option_choices = {
+        "view": ("diagonal", "side", "front"),
+        "style": ("two-arm", "single-arm"),
+        "arm": ("auto", "left", "right"),
+    }
+
+    def run_native(self, video_path: Path, options: dict[str, str]) -> dict[str, Any]:
+        from app.cv.runner import headless
+
+        folder = Path(__file__).resolve().parent
+        os.chdir(folder)  # legacy.py keeps its model file in the working directory
+        stub_notebook_libraries()
+        with headless({"Input source": "video", "Video file path": str(video_path),
+                       "Camera view": options["view"], "Row style": options["style"],
+                       "Arm to score": options["arm"]}):
+            script = runpy.run_path(str(folder / "legacy.py"), run_name="__main__")
+        return {"reps": script["rep_results"],
+                "details": {"restart_drop_deg": script["RESTART_DROP"]}}

@@ -1,8 +1,3 @@
-VIDEO_PATH=r"D:\Downoad\Bent Over Dumbbell Row.mp4"
-from pathlib import Path
-print(repr(VIDEO_PATH))
-print(Path(VIDEO_PATH).is_file())
-
 from pathlib import Path
 import urllib.request
 import zipfile
@@ -82,6 +77,7 @@ SIDE_IDS = {
 
 SMOOTH_WINDOW = 5          
 RETURN_TOL = 12.0         
+RESTART_DROP = 15.0        # 3° beyond RETURN_TOL; avoids treating a small elbow wobble as the next pull.
 MAX_PREP_SECONDS = 1.5      
 AUTO_SIDE_FRAMES = 30        
 ARM_CONF_FOR_SYMMETRY = 0.50 

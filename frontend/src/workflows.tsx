@@ -1,11 +1,108 @@
 import { useEffect, useRef, useState, type Dispatch, type FormEvent, type ReactNode, type SetStateAction } from 'react';
 import { coachReply, exercises, questions, type Exercise, type Session } from './data';
+import { api, liveSocketUrl, type AnalysisRecord, type WorkoutReportResponse } from './api/client.ts';
 import { Tutorial } from './pages';
 import { Badge, Button, ExerciseArt, field, Icon, Orb, PageTitle, panel } from './ui';
 
-const analysisSteps = ['Choose exercise', 'Recording guide', 'Add video', 'Sample processing'];
+const analysisSteps = ['Choose exercise', 'Recording guide', 'Add video', 'Analyze workout'];
 const processingSteps = ['Video processing', 'Pose detection', 'Movement analysis', 'Repetition evaluation', 'Report generation'];
-export function Analysis({ initial, complete }: { initial: Exercise | null; complete: (exercise: Exercise) => void }) {
+type LiveResult = Omit<AnalysisRecord, 'status' | 'created_at'> & { status?: 'completed'; created_at?: string };
+
+function LiveCamera({ exercise, complete }: { exercise: Exercise; complete: (exercise: Exercise, result: AnalysisRecord) => void }) {
+  const [media, setMedia] = useState<MediaStream | null>(null);
+  const [active, setActive] = useState(false);
+  const [finishing, setFinishing] = useState(false);
+  const [frameUrl, setFrameUrl] = useState('');
+  const [status, setStatus] = useState('Camera feedback will appear here while you exercise.');
+  const [error, setError] = useState('');
+  const video = useRef<HTMLVideoElement>(null);
+  const canvas = useRef<HTMLCanvasElement>(null);
+  const socket = useRef<WebSocket | null>(null);
+  const stream = useRef<MediaStream | null>(null);
+  const interval = useRef<number | null>(null);
+  const frameBusy = useRef(false);
+  const frameUrlRef = useRef('');
+
+  useEffect(() => {
+    if (!video.current || !media) return;
+    video.current.srcObject = media;
+    void video.current.play().catch(() => setError('Allow camera playback in the browser to start live feedback.'));
+  }, [media]);
+  useEffect(() => () => {
+    if (interval.current !== null) window.clearInterval(interval.current);
+    socket.current?.close();
+    stream.current?.getTracks().forEach(track => track.stop());
+    if (frameUrlRef.current) URL.revokeObjectURL(frameUrlRef.current);
+  }, []);
+
+  async function start() {
+    setError(''); setStatus('Requesting camera access…');
+    if (!navigator.mediaDevices?.getUserMedia) { setError('Camera access requires HTTPS or localhost in a supported browser.'); return; }
+    try {
+      const cameraStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }, audio: false });
+      stream.current = cameraStream; setMedia(cameraStream);
+      const ws = new WebSocket(liveSocketUrl(exercise.key));
+      socket.current = ws; ws.binaryType = 'blob';
+      ws.onopen = () => {
+        setActive(true); setStatus('Live form feedback is running. Finish the set when you are done.');
+        interval.current = window.setInterval(() => {
+          const source = video.current, target = canvas.current;
+          if (!source || !target || ws.readyState !== WebSocket.OPEN || frameBusy.current || source.videoWidth === 0 || ws.bufferedAmount > 1_000_000) return;
+          frameBusy.current = true;
+          const width = Math.min(640, source.videoWidth);
+          target.width = width; target.height = Math.round(width * source.videoHeight / source.videoWidth);
+          target.getContext('2d')?.drawImage(source, 0, 0, target.width, target.height);
+          target.toBlob(blob => {
+            if (blob && blob.size <= 900_000 && ws.readyState === WebSocket.OPEN) void blob.arrayBuffer().then(bytes => ws.send(bytes)).finally(() => { frameBusy.current = false; });
+            else frameBusy.current = false;
+          }, 'image/jpeg', 0.72);
+        }, 100);
+      };
+      ws.onmessage = event => {
+        if (typeof event.data === 'string') {
+          const payload = JSON.parse(event.data) as LiveResult & { error_code?: string; message?: string };
+          if (payload.error_code) { setError(payload.message || `Live analysis ended (${payload.error_code}).`); setFinishing(false); setActive(false); return; }
+          const record: AnalysisRecord = {
+            ...payload, status: 'completed', created_at: payload.created_at || new Date().toISOString(),
+            repetitions: payload.repetitions || [], mistakes: payload.mistakes || [], exercise_details: payload.exercise_details || {},
+          };
+          setStatus('Set complete. Opening your results…'); complete(exercise, record); return;
+        }
+        const nextUrl = URL.createObjectURL(event.data as Blob);
+        if (frameUrlRef.current) URL.revokeObjectURL(frameUrlRef.current);
+        frameUrlRef.current = nextUrl; setFrameUrl(nextUrl);
+      };
+      ws.onerror = () => setError('Could not connect to live analysis. Check that the backend and sign-in service are ready.');
+      ws.onclose = event => {
+        if (interval.current !== null) { window.clearInterval(interval.current); interval.current = null; }
+        setActive(false);
+        if (event.code !== 1000 && !finishing) setError('Live connection closed. The backend may still be waiting for authentication.');
+        cameraStream.getTracks().forEach(track => track.stop()); stream.current = null; setMedia(null);
+      };
+    } catch (cause) {
+      stream.current?.getTracks().forEach(track => track.stop()); stream.current = null; setMedia(null);
+      setError(cause instanceof Error ? cause.message : 'Could not start the live camera.');
+    }
+  }
+
+  function finishSet() {
+    const ws = socket.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    if (interval.current !== null) { window.clearInterval(interval.current); interval.current = null; }
+    setActive(false); setFinishing(true); setStatus('Finishing the set and calculating your final scores…'); ws.send('stop');
+  }
+
+  return <section className={`${panel} mt-4 p-4 sm:p-5`}>
+    <div className="flex flex-wrap items-center justify-between gap-3"><div><h3 className="font-display text-xl font-semibold">Live camera coaching</h3><p className="mt-1 text-sm text-muted">The existing exercise CV analyzes camera frames and returns its annotated view.</p></div>
+      {!active && !finishing && <Button variant="primary" icon="video" onClick={() => void start()}>Start live session</Button>}
+      {active && <Button variant="primary" icon="check" onClick={finishSet}>Finish set</Button>}{finishing && <Badge tone="orange">Finishing…</Badge>}
+    </div>
+    {media && <div className="relative mt-4 overflow-hidden rounded-xl border border-stroke bg-black"><video ref={video} autoPlay playsInline muted className={`max-h-[65vh] w-full object-contain ${frameUrl ? 'hidden' : ''}`} /><canvas ref={canvas} className="hidden" />{frameUrl && <img src={frameUrl} alt="Live computer-vision feedback with repetition and form annotations" className="max-h-[65vh] w-full object-contain" />}</div>}
+    <p className="mt-3 text-sm text-muted" role="status">{status}</p>{error && <p role="alert" className="mt-2 text-warning">{error}</p>}
+  </section>;
+}
+
+export function Analysis({ initial, complete, liveComplete }: { initial: Exercise | null; complete: (exercise: Exercise, analysis?: AnalysisRecord, report?: WorkoutReportResponse) => void; liveComplete: (exercise: Exercise, result: AnalysisRecord) => void }) {
   const [step, setStep] = useState(initial ? 1 : 0);
   const [exercise, setExercise] = useState<Exercise | null>(initial);
   const [file, setFile] = useState<File | null>(null);
@@ -14,6 +111,9 @@ export function Analysis({ initial, complete }: { initial: Exercise | null; comp
   const [demo, setDemo] = useState(false);
   const [drag, setDrag] = useState(false);
   const [progress, setProgress] = useState(0);
+  const [analysisStatus, setAnalysisStatus] = useState('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [analysisId, setAnalysisId] = useState('');
   const [recording, setRecording] = useState(false);
   const [cameraPending, setCameraPending] = useState(false);
   const camera = useRef<HTMLVideoElement>(null);
@@ -28,10 +128,10 @@ export function Analysis({ initial, complete }: { initial: Exercise | null; comp
     return () => URL.revokeObjectURL(nextUrl);
   }, [file]);
   useEffect(() => {
-    if (step !== 3) return;
+    if (step !== 3 || !demo) return;
     const timer = window.setInterval(() => setProgress(value => Math.min(100, value + 5)), 165);
     return () => window.clearInterval(timer);
-  }, [step]);
+  }, [step, demo]);
   useEffect(() => { if (recording && camera.current) camera.current.srcObject = stream.current; }, [recording]);
   useEffect(() => () => {
     cameraRequest.current++;
@@ -39,10 +139,43 @@ export function Analysis({ initial, complete }: { initial: Exercise | null; comp
     stream.current?.getTracks().forEach(track => track.stop());
   }, []);
   function changeStep(next: number) { setStep(next); setError(''); requestAnimationFrame(() => heading.current?.focus()); }
+  async function submitVideo() {
+    if (!exercise || !file || isSubmitting) return;
+    setError('');
+    setDemo(false);
+    setIsSubmitting(true);
+    setAnalysisStatus('Uploading video…');
+    changeStep(3);
+    try {
+      let result = await api.createAnalysis(file, exercise.key);
+      setAnalysisId(result.analysis_id);
+      for (let attempt = 0; result.status !== 'completed' && result.status !== 'failed' && attempt < 300; attempt++) {
+        setAnalysisStatus(result.status === 'queued' ? 'Waiting for the analysis worker…' : 'Analyzing the workout video…');
+        await new Promise(resolve => window.setTimeout(resolve, 2000));
+        result = await api.getAnalysis(result.analysis_id);
+      }
+      if (result.status === 'failed') throw new Error(`Analysis failed${result.error_code ? ` (${result.error_code})` : ''}. Try a different video or camera angle.`);
+      if (result.status !== 'completed') throw new Error('Analysis is taking longer than expected. You can open this workout again from history when it finishes.');
+      setAnalysisStatus('Generating your evidence-based report…');
+      try {
+        const report = await api.createReport(result.analysis_id);
+        complete(exercise, result, report);
+      } catch {
+        // Preserve the completed CV result; the report screen can retry Gemini separately.
+        complete(exercise, result);
+      }
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : 'The workout could not be analyzed.';
+      setError(message);
+      setAnalysisStatus('');
+    } finally {
+      setIsSubmitting(false);
+    }
+  }
   function useFile(next: File | undefined) {
     if (!next) return;
     if (!(next.type.startsWith('video/') || (!next.type && /\.(mp4|mov|webm)$/i.test(next.name)))) { setError('Choose a supported video file, such as MP4, MOV, or WebM.'); return; }
-    if (next.size > 100 * 1024 * 1024) { setError('This preview accepts videos up to 100 MB.'); return; }
+    if (next.size > 150 * 1024 * 1024) { setError('Videos must be 150 MB or smaller.'); return; }
     if (!next.size) { setError('This video file is empty. Choose another file.'); return; }
     setError(''); setDemo(false); setFile(next);
   }
@@ -75,20 +208,21 @@ export function Analysis({ initial, complete }: { initial: Exercise | null; comp
     }
   }
   const stage = Math.floor(progress / 20);
-  return <><PageTitle title="Analyze workout" description="Preview the form review flow for one exercise at a time." /><ol className="mb-5 grid grid-cols-2 gap-2 sm:grid-cols-4">{analysisSteps.map((label, i) => <li key={label} aria-current={step === i ? 'step' : undefined} className={`flex min-h-14 items-center gap-2 rounded-xl border px-3 font-medium ${step === i ? 'border-[#8050b7] bg-[#322047] text-white' : 'border-stroke bg-card text-muted'}`}><span className="grid size-7 shrink-0 place-items-center rounded-lg bg-raised text-accent">{step > i ? <Icon name="check" size={15} /> : i+1}</span>{label}</li>)}</ol>
+  return <><PageTitle title="Analyze workout" description="Upload one exercise video to receive computer-vision feedback." /><ol className="mb-5 grid grid-cols-2 gap-2 sm:grid-cols-4">{analysisSteps.map((label, i) => <li key={label} aria-current={step === i ? 'step' : undefined} className={`flex min-h-14 items-center gap-2 rounded-xl border px-3 font-medium ${step === i ? 'border-[#8050b7] bg-[#322047] text-white' : 'border-stroke bg-card text-muted'}`}><span className="grid size-7 shrink-0 place-items-center rounded-lg bg-raised text-accent">{step > i ? <Icon name="check" size={15} /> : i+1}</span>{label}</li>)}</ol>
     <section className={`${panel} p-4 sm:p-6`}>
-      <h2 tabIndex={-1} ref={heading} className="font-display text-2xl font-semibold outline-none">{step === 0 ? 'Choose an exercise' : step === 1 ? `How to record ${exercise?.name}` : step === 2 ? 'Add your workout video' : progress === 100 ? 'Sample report ready' : 'Previewing analysis steps'}</h2>
+      <h2 tabIndex={-1} ref={heading} className="font-display text-2xl font-semibold outline-none">{step === 0 ? 'Choose an exercise' : step === 1 ? `How to record ${exercise?.name}` : step === 2 ? 'Add your workout video' : demo && progress === 100 ? 'Sample report ready' : analysisStatus || (demo ? 'Previewing sample analysis' : 'Analysis status')}</h2>
       {step === 0 && <><p className="mt-1 text-muted">Select the movement you want to review.</p><div className="my-5 grid gap-2 sm:grid-cols-2 xl:grid-cols-3" role="group" aria-label="Supported exercises">{exercises.map(item => <Button key={item.name} className="justify-start" variant={item === exercise ? 'primary' : 'secondary'} icon="dumbbell" aria-pressed={item === exercise} onClick={() => setExercise(item)}>{item.name}</Button>)}</div><Button variant="primary" disabled={!exercise} onClick={() => changeStep(1)}>Continue <Icon name="right" size={17} /></Button></>}
       {step === 1 && exercise && <><p className="mt-1 text-muted">{exercise.description}</p><div className="my-5 grid gap-4 lg:grid-cols-2"><div className="rounded-xl border border-stroke bg-base p-4"><h3 className="font-semibold">Camera positioning</h3><ul className="mt-2 list-disc space-y-2 pl-5 text-muted"><li>Use a stable camera in a well-lit area.</li><li>Film from the side or a three-quarter angle so your joints remain visible.</li><li>Keep your whole body in frame, including your hands and feet.</li><li>Record one exercise with a clear start and finish.</li></ul></div><Tutorial exercise={exercise} /></div><div className="flex flex-wrap gap-2"><Button icon="left" onClick={() => changeStep(0)}>Back</Button><Button variant="primary" onClick={() => changeStep(2)}>Continue to video <Icon name="right" size={17} /></Button></div></>}
-      {step === 2 && <><p className="mt-1 text-muted">Your footage stays in your browser. No upload or real analysis occurs in this preview.</p>
+      {step === 2 && <><p className="mt-1 text-muted">Upload a clip for analysis after recording, or use live camera coaching to see the existing CV feedback while you exercise.</p>
+        {exercise && <LiveCamera exercise={exercise} complete={liveComplete} />}
         <div className="my-5 grid gap-4 lg:grid-cols-2"><div className={`grid content-center justify-items-center gap-3 rounded-xl border border-dashed p-5 text-center ${drag ? 'border-accent bg-raised' : 'border-[#725098] bg-[#1c132c]'}`} onDragOver={e => { e.preventDefault(); if (!recording && !cameraPending) setDrag(true); }} onDragLeave={() => setDrag(false)} onDrop={e => { e.preventDefault(); setDrag(false); if (!recording && !cameraPending) useFile(e.dataTransfer.files[0]); }}>
-          <span className="grid size-12 place-items-center rounded-xl bg-raised text-accent"><Icon name="upload" /></span><p className="font-semibold">Drag and drop a video</p><p className="text-muted">MP4, MOV or WebM · up to 100 MB</p>
+          <span className="grid size-12 place-items-center rounded-xl bg-raised text-accent"><Icon name="upload" /></span><p className="font-semibold">Drag and drop a video</p><p className="text-muted">MP4, MOV or WebM · up to 150 MB</p>
           <div className="flex flex-wrap justify-center gap-2"><label className={`relative inline-flex min-h-11 items-center justify-center rounded-lg border border-stroke bg-[#2a1a3e] px-4 font-semibold text-accent focus-within:outline-2 focus-within:outline-accent ${recording || cameraPending ? 'opacity-50' : 'cursor-pointer'}`}>Choose file<input type="file" accept="video/*,.mov,.webm,.mp4" aria-label="Choose workout video" disabled={recording || cameraPending} className="sr-only" onChange={e => { useFile(e.target.files?.[0]); e.target.value = ''; }} /></label><Button icon="video" disabled={cameraPending} onClick={() => { if (recording) recorder.current?.stop(); else void startCamera(); }}>{recording ? 'Stop recording' : cameraPending ? 'Opening camera…' : 'Record with camera'}</Button></div>
-          <Button variant="ghost" disabled={recording || cameraPending} onClick={() => { setFile(null); setDemo(true); setError(''); }}>Use sample session instead</Button>
+          <Button variant="ghost" disabled={recording || cameraPending} onClick={() => { setFile(null); setDemo(true); setError(''); }}>Explore sample session</Button>
         </div><div className="flex min-w-0 flex-col items-center justify-center gap-3 overflow-hidden rounded-xl border border-stroke bg-base p-3">{recording ? <><video ref={camera} autoPlay playsInline muted className="max-h-56 w-full rounded-lg" /><Badge tone="orange">Recording</Badge></> : url && file ? <><video key={url} src={url} controls playsInline className="max-h-56 w-full rounded-lg" onError={() => setError('This browser can’t preview the video format. Try MP4 or WebM.')} /><span className="max-w-full break-all text-center text-muted">{file.name} · {(file.size / 1024 / 1024).toFixed(2)} MB</span><div className="flex flex-wrap items-center justify-center gap-2"><Badge>Loaded locally · 100%</Badge><Button variant="ghost" onClick={() => { setFile(null); setError(''); }}>Remove video</Button></div></> : demo && exercise ? <div className="text-center"><div className="h-36"><ExerciseArt index={exercises.indexOf(exercise)} /></div><Badge>Sample session selected</Badge></div> : <p className="p-4 text-center text-muted">Your video preview will appear here.</p>}</div></div>
-        {error && <p className="mb-4 text-warning" role="alert">{error}</p>}<div className="flex flex-wrap gap-2"><Button icon="left" disabled={recording || cameraPending} onClick={() => changeStep(1)}>Back</Button><Button variant="primary" icon="scan" disabled={(!file && !demo) || recording || cameraPending} onClick={() => { setProgress(0); changeStep(3); }}>Submit for analysis preview</Button></div>
+        {error && <p className="mb-4 text-warning" role="alert">{error}</p>}<div className="flex flex-wrap gap-2"><Button icon="left" disabled={recording || cameraPending || isSubmitting} onClick={() => changeStep(1)}>Back</Button><Button variant="primary" icon="scan" disabled={(!file && !demo) || recording || cameraPending || isSubmitting} onClick={() => { if (demo) { setProgress(0); setAnalysisStatus(''); changeStep(3); } else void submitVideo(); }}>{demo ? 'Run sample preview' : 'Upload and analyze'}</Button></div>
       </>}
-      {step === 3 && exercise && <><p className="mt-1 text-muted">{exercise.name} · Simulated steps for the computer vision pipeline. Results are sample data and are not based on your video.</p><div className="my-5 grid gap-4 md:grid-cols-2"><div className="flex min-h-52 items-center justify-center rounded-xl border border-stroke bg-base p-3">{url ? <video src={url} controls playsInline aria-label="Local workout video" className="max-h-60 w-full rounded-xl" /> : <Orb className="h-44 w-full max-w-sm" />}</div><div className="rounded-xl border border-stroke bg-base p-4"><div className="mb-2 flex justify-between"><span>Simulation progress</span><span className="text-accent">{progress}%</span></div><progress aria-label="Simulation progress" value={progress} max={100} className="mb-3 h-2 w-full overflow-hidden rounded-full bg-raised [&::-webkit-progress-bar]:bg-raised [&::-webkit-progress-value]:bg-[#a664fd] [&::-moz-progress-bar]:bg-[#a664fd]" /><ol className="space-y-3">{processingSteps.map((item, i) => <li key={item} className={`flex items-center gap-2 ${i > stage ? 'text-muted' : 'text-accent'}`}><Icon name={i < stage ? 'check' : i === stage ? 'activity' : 'clock'} size={16} />{item}<span className="ml-auto text-sm">{i < stage ? 'Done' : i === stage ? 'In progress' : 'Waiting'}</span></li>)}</ol></div></div><div className="flex flex-wrap gap-2"><Button icon="left" onClick={() => changeStep(2)}>Back to video</Button><Button variant="primary" disabled={progress < 100} onClick={() => complete(exercise)}>View sample report <Icon name="right" size={16} /></Button></div></>}
+      {step === 3 && exercise && <><p className="mt-1 text-muted">{demo ? 'This sample is illustrative and is not based on your video.' : analysisId ? `Analysis ID: ${analysisId}` : 'Your upload is being sent to the backend.'}</p><div className="my-5 grid gap-4 md:grid-cols-2"><div className="flex min-h-52 items-center justify-center rounded-xl border border-stroke bg-base p-3">{url ? <video src={url} controls playsInline aria-label="Local workout video" className="max-h-60 w-full rounded-xl" /> : <Orb className="h-44 w-full max-w-sm" />}</div><div className="rounded-xl border border-stroke bg-base p-4">{demo ? <><div className="mb-2 flex justify-between"><span>Sample progress</span><span className="text-accent">{progress}%</span></div><progress aria-label="Sample progress" value={progress} max={100} className="mb-3 h-2 w-full overflow-hidden rounded-full bg-raised [&::-webkit-progress-bar]:bg-raised [&::-webkit-progress-value]:bg-[#a664fd] [&::-moz-progress-bar]:bg-[#a664fd]" /><ol className="space-y-3">{processingSteps.map((item, i) => <li key={item} className={`flex items-center gap-2 ${i > stage ? 'text-muted' : 'text-accent'}`}><Icon name={i < stage ? 'check' : i === stage ? 'activity' : 'clock'} size={16} />{item}<span className="ml-auto text-sm">{i < stage ? 'Done' : i === stage ? 'In progress' : 'Waiting'}</span></li>)}</ol></> : <div role="status" className="flex min-h-40 flex-col items-center justify-center gap-3 text-center"><span className="size-8 animate-spin rounded-full border-2 border-accent border-t-transparent" /><p>{analysisStatus || 'Waiting for the backend…'}</p>{isSubmitting && <p className="text-sm text-muted">Keep this page open while the worker processes the video.</p>}</div>}</div></div>{error && <p className="mb-4 text-warning" role="alert">{error}</p>}<div className="flex flex-wrap gap-2"><Button icon="left" disabled={isSubmitting} onClick={() => changeStep(2)}>Back to video</Button>{demo && <Button variant="primary" disabled={progress < 100} onClick={() => complete(exercise)}>View sample report <Icon name="right" size={16} /></Button>}{error && !demo && file && <Button variant="primary" icon="refresh" disabled={isSubmitting} onClick={() => void submitVideo()}>Try upload again</Button>}</div></>}
     </section></>;
 }
 
@@ -99,34 +233,34 @@ function Dialog({ title, close, children }: { title: string; close: () => void; 
   useEffect(() => { dialog.current?.showModal(); }, []);
   return <dialog ref={dialog} onCancel={event => { event.preventDefault(); close(); }} aria-label={title} className={`${panel} m-auto w-[min(420px,calc(100vw-24px))] p-5 text-white shadow-2xl backdrop:bg-black/70`}><div className="mb-3 flex items-center justify-between gap-3"><h2 className="font-display text-2xl font-semibold">{title}</h2><Button variant="ghost" icon="close" aria-label="Close dialog" onClick={close} /></div>{children}</dialog>;
 }
-export function Coach({ sessions, messages, setMessages, times, setTimes }: { sessions: Session[]; messages: Message[]; setMessages: Dispatch<SetStateAction<Message[]>>; times: boolean; setTimes: (value: boolean) => void }) {
+export function Coach({ sessions, messages, setMessages, times, setTimes, onAsk, demo = false }: { sessions: Session[]; messages: Message[]; setMessages: Dispatch<SetStateAction<Message[]>>; times: boolean; setTimes: (value: boolean) => void; onAsk?: (question: string) => Promise<string>; demo?: boolean }) {
   const [draft, setDraft] = useState('');
   const [typing, setTyping] = useState(false);
   const [settings, setSettings] = useState(false);
-  const timer = useRef<number | null>(null);
   const chat = useRef<HTMLDivElement>(null);
   const settingsButton = useRef<HTMLButtonElement>(null);
   useEffect(() => { if (chat.current) chat.current.scrollTop = chat.current.scrollHeight; }, [messages.length, typing]);
-  useEffect(() => () => {
-    if (timer.current) window.clearTimeout(timer.current);
-  }, []);
-  function send(text: string) {
+  async function send(text: string) {
     const trimmed = text.trim();
     if (!trimmed || typing) return;
     const id = Date.now();
     setMessages(current => [...current, { id, role: 'user', text: trimmed, time: new Date() }]);
     setDraft(''); setTyping(true);
-    timer.current = window.setTimeout(() => {
-      setMessages(current => [...current, { id: id + 1, role: 'coach', text: coachReply(trimmed, sessions), time: new Date() }]);
-      timer.current = null; setTyping(false);
-    }, 600);
+    try {
+      const answer = onAsk ? await onAsk(trimmed) : coachReply(trimmed, sessions);
+      setMessages(current => [...current, { id: id + 1, role: 'coach', text: answer, time: new Date() }]);
+    } catch (cause) {
+      setMessages(current => [...current, { id: id + 1, role: 'coach', text: cause instanceof Error ? cause.message : 'The assistant is unavailable right now.', time: new Date() }]);
+    } finally {
+      setTyping(false);
+    }
   }
   function closeSettings() { setSettings(false); requestAnimationFrame(() => settingsButton.current?.focus()); }
-  return <><PageTitle title="AI fitness coach" description="Explore your sample workouts with a coach that can compare scores and spot patterns." /><section className={`${panel} mx-auto max-w-5xl overflow-hidden`}><header className="flex flex-wrap items-center gap-3 border-b border-stroke bg-[#201530] px-4 py-3 sm:px-6"><span className="grid size-11 shrink-0 place-items-center rounded-xl border border-[#6d4799] bg-[#392253] text-accent"><Icon name="sparkle" /></span><div className="mr-auto"><h2 className="font-display text-xl font-semibold">FitVision Coach</h2><Badge tone="green"><span className="size-1.5 rounded-full bg-lime" /> Online preview</Badge></div><button ref={settingsButton} className="grid size-11 place-items-center rounded-xl border border-stroke text-accent hover:bg-raised" aria-label="Conversation settings" aria-haspopup="dialog" onClick={() => setSettings(true)}><Icon name="settings" /></button></header>
-    <div ref={chat} role="log" aria-label="Coach conversation" className="h-[min(46vh,460px)] min-h-56 space-y-4 overflow-y-auto p-4 sm:p-6"><div className="flex items-start gap-2"><span className="grid size-8 shrink-0 place-items-center rounded-lg bg-raised text-accent"><Icon name="sparkle" size={16} /></span><div className="max-w-[min(85%,620px)] rounded-2xl rounded-tl-sm border border-[#4e326d] bg-[#251739] px-4 py-3"><p>Hi! I can compare your sample workout scores, explain common form mistakes, and suggest what to practice next. What would you like to review?</p><p className="mt-2 text-muted">Replies are generated locally from sample data, not a connected AI service.</p></div></div>
+  return <><PageTitle title="AI fitness coach" description={demo ? 'Explore the coach with sample workouts.' : 'Ask Gemini about training and your saved workout history.'} /><section className={`${panel} mx-auto max-w-5xl overflow-hidden`}><header className="flex flex-wrap items-center gap-3 border-b border-stroke bg-[#201530] px-4 py-3 sm:px-6"><span className="grid size-11 shrink-0 place-items-center rounded-xl border border-[#6d4799] bg-[#392253] text-accent"><Icon name="sparkle" /></span><div className="mr-auto"><h2 className="font-display text-xl font-semibold">FitVision Coach</h2><Badge tone={demo ? 'orange' : 'green'}><span className={`size-1.5 rounded-full ${demo ? 'bg-warning' : 'bg-lime'}`} /> {demo ? 'Preview mode' : 'Gemini connected'}</Badge></div><button ref={settingsButton} className="grid size-11 place-items-center rounded-xl border border-stroke text-accent hover:bg-raised" aria-label="Conversation settings" aria-haspopup="dialog" onClick={() => setSettings(true)}><Icon name="settings" /></button></header>
+    <div ref={chat} role="log" aria-label="Coach conversation" className="h-[min(46vh,460px)] min-h-56 space-y-4 overflow-y-auto p-4 sm:p-6"><div className="flex items-start gap-2"><span className="grid size-8 shrink-0 place-items-center rounded-lg bg-raised text-accent"><Icon name="sparkle" size={16} /></span><div className="max-w-[min(85%,620px)] rounded-2xl rounded-tl-sm border border-[#4e326d] bg-[#251739] px-4 py-3"><p>أهلاً! أقدر أساعدك في أسئلة التمرين وأراجع تقدمك من جلساتك المسجلة.</p>{demo && <p className="mt-2 text-muted">الردود في وضع المعاينة مبنية على بيانات تجريبية.</p>}</div></div>
     {messages.map(message => <div key={message.id} className={`flex items-start gap-2 ${message.role === 'user' ? 'justify-end' : ''}`}>{message.role === 'coach' && <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-raised text-accent"><Icon name="sparkle" size={16} /></span>}<div className={`max-w-[min(85%,620px)] rounded-2xl border px-4 py-3 ${message.role === 'user' ? 'rounded-tr-sm border-stroke bg-[#161321]' : 'rounded-tl-sm border-[#4e326d] bg-[#251739]'}`}><span className="sr-only">{message.role === 'user' ? 'You: ' : 'FitVision Coach: '}</span><p className="break-words leading-relaxed">{message.text}</p>{times && <p className="mt-1 text-muted">{timeLabel(message.time)}</p>}</div></div>)}
     {typing && <p className="animate-pulse pl-10 text-accent">Coach is preparing a reply…</p>}</div>
-    <div className="border-t border-stroke p-4 sm:p-5"><div className="mb-3 flex flex-wrap gap-2">{questions.map(question => <Button key={question} disabled={typing} onClick={() => send(question)}>{question}</Button>)}</div><form className="flex gap-2" onSubmit={event => { event.preventDefault(); send(draft); }}><input className={field} value={draft} onChange={event => setDraft(event.target.value)} aria-label="Message FitVision Coach" placeholder="Ask about your training…" maxLength={500} /><Button type="submit" icon="send" variant="primary" disabled={typing || !draft.trim()} aria-label="Send message" /></form></div></section>
+    <div className="border-t border-stroke p-4 sm:p-5"><div className="mb-3 flex flex-wrap gap-2">{questions.map(question => <Button key={question} disabled={typing} onClick={() => void send(question)}>{question}</Button>)}</div><form className="flex gap-2" onSubmit={event => { event.preventDefault(); void send(draft); }}><input className={field} value={draft} onChange={event => setDraft(event.target.value)} aria-label="Message FitVision Coach" placeholder="Ask about your training…" maxLength={500} /><Button type="submit" icon="send" variant="primary" disabled={typing || !draft.trim()} aria-label="Send message" /></form></div></section>
     {settings && <Dialog title="Conversation settings" close={closeSettings}><label className="flex min-h-11 items-center gap-3"><input type="checkbox" checked={times} onChange={e => setTimes(e.target.checked)} className="accent-violet-500" /> Show message timestamps</label><Button className="mt-3" disabled={typing || !messages.length} icon="history" onClick={() => { setMessages([]); closeSettings(); }}>Clear preview conversation</Button></Dialog>}</>;
 }
 

@@ -3,6 +3,7 @@ import { createSample, exercises, samples, type Exercise, type Session } from '.
 import { Badge, Brand, Button, field, Icon, Orb, panel } from './ui';
 import { Dashboard, Details, History, Library, Progress, Report } from './pages';
 import { Analysis, Coach, Plan, Settings, type Message, type Profile } from './workflows';
+import { api, type AnalysisRecord, type DashboardRecord, type WorkoutReportResponse } from './api/client.ts';
 
 type Page = 'dashboard' | 'library' | 'details' | 'analysis' | 'progress' | 'coach' | 'plan' | 'history' | 'report' | 'settings' | 'auth';
 const navigation = [
@@ -10,13 +11,41 @@ const navigation = [
 ] as const;
 const extra: Partial<Record<Page, string>> = { details: 'Exercise Details', report: 'Workout Report', plan: 'Adaptive Plan' };
 
+function pageForPath(pathname: string): Page {
+  if (pathname.startsWith('/exercises/')) return 'details';
+  if (pathname.startsWith('/reports/')) return 'report';
+  const routes: Record<string, Page> = {
+    '/': 'dashboard', '/exercises': 'library', '/analysis': 'analysis', '/progress': 'progress',
+    '/assistant': 'coach', '/plan': 'plan', '/history': 'history', '/settings': 'settings', '/auth': 'auth',
+  };
+  return routes[pathname] ?? 'dashboard';
+}
+
+function sessionFromAnalysis(record: AnalysisRecord, report?: WorkoutReportResponse): Session | null {
+  const exercise = exercises.find(item => item.key === record.exercise_key);
+  if (!exercise) return null;
+  const scores = record.repetitions.map(rep => rep.score).filter((score): score is number => typeof score === 'number');
+  return {
+    id: record.analysis_id,
+    exercise,
+    date: new Date(record.created_at),
+    scores,
+    totalReps: record.total_reps ?? record.repetitions.length,
+    overallScore: record.overall_score ?? null,
+    mistakes: record.mistakes,
+    repDetails: record.repetitions,
+    exerciseDetails: record.exercise_details,
+    report,
+  };
+}
+
 function Auth({ enter }: { enter: () => void }) {
   const [mode, setMode] = useState<'login' | 'signup' | 'reset'>('login');
   const [notice, setNotice] = useState('');
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (mode === 'reset') setNotice('Password reset is preview-only. No email was sent.');
-    else enter();
+    if (mode === 'reset') setNotice('Password reset is not connected yet. No email was sent.');
+    else setNotice('Real sign-in is waiting for the backend authentication API. Use “Explore demo” to preview the interface.');
   }
   return <main className="grid min-h-screen lg:grid-cols-[1.05fr_1fr]"><div className="relative hidden min-h-full overflow-hidden border-r border-stroke bg-[#160d26] lg:flex lg:flex-col lg:justify-between lg:p-12">
     <img src="/fitvision-hero.png" alt="" className="absolute inset-0 h-full w-full object-cover object-[63%_center]" onError={e => { e.currentTarget.hidden = true; }} /><div className="absolute inset-0 bg-gradient-to-t from-base via-base/30 to-base/60" /><div className="relative"><Brand /></div><div className="relative max-w-lg"><Badge><Icon name="sparkle" size={13} /> THE INTELLIGENT WAY TO TRAIN</Badge><h2 className="mt-5 font-display text-6xl leading-[.98] font-bold">Better form.<br /><span className="text-accent">Stronger you.</span></h2><p className="mt-5 text-base text-muted">Review your technique, understand your progress, and know what to work on next.</p></div>
@@ -26,13 +55,17 @@ function Auth({ enter }: { enter: () => void }) {
 }
 
 export default function App() {
-  const [page, setPage] = useState<Page>('dashboard');
+  const [page, setPage] = useState<Page>(() => pageForPath(window.location.pathname));
   const [openNav, setOpenNav] = useState(false);
   const [popup, setPopup] = useState<'notifications' | 'profile' | null>(null);
   const [unread, setUnread] = useState(true);
-  const [selected, setSelected] = useState<Exercise>(exercises[5]);
+  const [selected, setSelected] = useState<Exercise>(exercises[0]);
   const [initial, setInitial] = useState<Exercise | null>(null);
   const [sessions, setSessions] = useState<Session[]>(samples);
+  const [demoMode, setDemoMode] = useState(true);
+  const [dashboard, setDashboard] = useState<DashboardRecord | null>(null);
+  const [connectionNotice, setConnectionNotice] = useState('');
+  const [autoPlayReportAudio, setAutoPlayReportAudio] = useState(false);
   const [report, setReport] = useState<Session>(samples[0]);
   const [range, setRange] = useState(7);
   const [profile, setProfile] = useState<Profile>({ name: 'Alex Morgan', email: 'alex@example.com', goal: 'Improve exercise form', reminders: true, summaries: true, avatar: '' });
@@ -43,6 +76,61 @@ export default function App() {
   const main = useRef<HTMLElement>(null);
   const hasMounted = useRef(false);
   useEffect(() => { document.title = 'FitVision AI · Fitness Workspace'; }, []);
+  useEffect(() => {
+    let active = true;
+    async function loadAccountData() {
+      try {
+        const [catalog, analyses, dashboardData] = await Promise.all([
+          api.listExercises(),
+          api.listAnalyses(100),
+          api.getDashboard('Africa/Cairo'),
+        ]);
+        const supported = new Set(catalog.items.filter(item => item.analysis_available !== false).map(item => item.key));
+        const loaded = analyses.items
+          .filter(item => item.status === 'completed' && supported.has(item.exercise_key))
+          .map(item => sessionFromAnalysis(item))
+          .filter((item): item is Session => item !== null);
+        if (!active) return;
+        setSessions(loaded);
+        setDashboard(dashboardData);
+        setDemoMode(false);
+        setConnectionNotice('');
+        if (report.id.startsWith('sample-') && loaded.length) setReport(loaded[0]);
+        const parts = window.location.pathname.split('/').filter(Boolean);
+        if (parts[0] === 'exercises' && parts[1]) {
+          const exercise = exercises.find(item => item.key === decodeURIComponent(parts[1]));
+          if (exercise) setSelected(exercise);
+        }
+        if (parts[0] === 'reports' && parts[1]) {
+          const savedReport = loaded.find(item => item.id === decodeURIComponent(parts[1]));
+          if (savedReport) setReport(savedReport);
+        }
+      } catch (cause) {
+        if (!active) return;
+        setDemoMode(true);
+        setDashboard(null);
+        setConnectionNotice(cause instanceof Error ? cause.message : 'Backend is unavailable.');
+      }
+    }
+    void loadAccountData();
+    return () => { active = false; };
+  }, []);
+  useEffect(() => {
+    const handlePopState = () => {
+      const parts = window.location.pathname.split('/').filter(Boolean);
+      if (parts[0] === 'exercises' && parts[1]) {
+        const exercise = exercises.find(item => item.key === decodeURIComponent(parts[1]));
+        if (exercise) setSelected(exercise);
+      }
+      if (parts[0] === 'reports' && parts[1]) {
+        const session = sessions.find(item => item.id === decodeURIComponent(parts[1]));
+        if (session) setReport(session);
+      }
+      setPage(pageForPath(window.location.pathname));
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, [sessions]);
   useEffect(() => {
     if (hasMounted.current) main.current?.focus();
     hasMounted.current = true;
@@ -57,14 +145,36 @@ export default function App() {
     window.addEventListener('keydown', dismiss);
     return () => window.removeEventListener('keydown', dismiss);
   }, [openNav, popup]);
-  function go(next: Page) {
+  function go(next: Page, pathOverride?: string) {
+    const paths: Record<Page, string> = { dashboard: '/', library: '/exercises', details: `/exercises/${selected.key}`, analysis: '/analysis', progress: '/progress', coach: '/assistant', plan: '/plan', history: '/history', report: `/reports/${report.id}`, settings: '/settings', auth: '/auth' };
+    const path = pathOverride ?? paths[next];
+    if (window.location.pathname !== path) window.history.pushState({ page: next }, '', path);
     setPage(next); setPopup(null); setOpenNav(false); window.scrollTo(0, 0);
   }
   function start(exercise: Exercise | null = null) { setInitial(exercise); go('analysis'); }
-  function viewReport(session: Session) { setReport(session); go('report'); }
-  function finish(exercise: Exercise) {
-    const demo = createSample(exercise, new Date(), Date.now(), 10, 88);
-    setSessions(current => [demo, ...current]); viewReport(demo);
+  function viewReport(session: Session) { setReport(session); go('report', `/reports/${encodeURIComponent(session.id)}`); }
+  function finish(exercise: Exercise, analysis?: AnalysisRecord, aiReport?: WorkoutReportResponse) {
+    if (!analysis) {
+      const sample = createSample(exercise, new Date(), Date.now(), 10, 88);
+      setAutoPlayReportAudio(false); setDemoMode(true); setSessions(current => [sample, ...current]); viewReport(sample); return;
+    }
+    const saved = sessionFromAnalysis(analysis, aiReport);
+    if (!saved) { setConnectionNotice(`Unknown exercise key: ${analysis.exercise_key}`); return; }
+    setAutoPlayReportAudio(true); setDemoMode(false); setConnectionNotice(''); setSessions(current => [saved, ...current.filter(item => item.id !== saved.id)]);
+    setReport(saved); go('report', `/reports/${encodeURIComponent(saved.id)}`);
+    void api.getDashboard('Africa/Cairo').then(setDashboard).catch(() => setDashboard(null));
+  }
+  async function finishLive(exercise: Exercise, analysis: AnalysisRecord) {
+    try {
+      const aiReport = await api.createReport(analysis.analysis_id);
+      finish(exercise, analysis, aiReport);
+    } catch {
+      finish(exercise, analysis);
+    }
+  }
+  async function askAssistant(question: string) {
+    const result = await api.askAssistant(question);
+    return result.answer;
   }
   const initials = profile.name.trim().split(/\s+/).slice(0, 2).map(part => part[0]?.toUpperCase()).join('') || 'A';
   const avatar = (size = 'size-9') => <span className={`${size} relative grid shrink-0 place-items-center overflow-hidden rounded-full border border-[#b183f0]/45 bg-gradient-to-br from-[#7747b1] to-[#402064] text-xs font-bold text-white`}><span aria-hidden="true">{initials}</span>{profile.avatar && <img key={profile.avatar} src={profile.avatar} alt="" className="absolute inset-0 h-full w-full object-cover" onError={e => { e.currentTarget.hidden = true; }} />}</span>;
@@ -92,14 +202,15 @@ export default function App() {
       {popup && <div className={`${panel} absolute top-[61px] right-4 z-30 w-[min(290px,calc(100vw-32px))] p-4 shadow-2xl sm:right-8`}>{popup === 'notifications' ? <><h2 className="font-semibold">Notifications</h2><p className="mt-2 text-muted">You’re all caught up. This preview does not send notifications.</p></> : <div className="grid gap-1"><Button variant="ghost" icon="user" onClick={() => go('settings')}>Profile & settings</Button><Button variant="ghost" icon="logout" onClick={() => go('auth')}>Open sign-in preview</Button></div>}</div>}
     </header>
     <main id="main-content" ref={main} tabIndex={-1} className="mx-auto max-w-[1536px] px-4 pt-6 pb-10 outline-none sm:px-7 lg:px-8">
-      {page === 'dashboard' && <Dashboard name={profile.name} sessions={sessions} range={range} setRange={setRange} start={() => start()} coach={() => go('coach')} history={() => { setHistoryExercise('All exercises'); go('history'); }} open={viewReport} />}
-      {page === 'library' && <Library open={exercise => { setSelected(exercise); go('details'); }} />}
+      {connectionNotice && <div role="status" className="mx-auto mt-4 max-w-[1536px] px-4 sm:px-7 lg:px-8"><div className="rounded-xl border border-warning/30 bg-warning/5 p-3 text-sm text-muted">Live account data isn’t available, so preview data is shown. {connectionNotice} The backend login dependency must be connected before protected API calls can succeed.</div></div>}
+      {page === 'dashboard' && <Dashboard name={profile.name} sessions={sessions} range={range} setRange={setRange} start={() => start()} coach={() => go('coach')} history={() => { setHistoryExercise('All exercises'); go('history'); }} open={viewReport} dashboard={dashboard} demo={demoMode} />}
+      {page === 'library' && <Library open={exercise => { setSelected(exercise); go('details', `/exercises/${encodeURIComponent(exercise.key)}`); }} />}
       {page === 'details' && <Details exercise={selected} back={() => go('library')} start={() => start(selected)} />}
-      {page === 'analysis' && <Analysis key={initial?.name ?? 'new'} initial={initial} complete={finish} />}
-      {page === 'report' && <Report key={report.id} session={report} history={() => { setHistoryExercise(report.exercise.name); go('history'); }} progress={() => { setProgressExercise(report.exercise.name); go('progress'); }} />}
-      {page === 'history' && <History sessions={sessions} initial={historyExercise} open={viewReport} />}
-      {page === 'progress' && <Progress sessions={sessions} initial={progressExercise} open={viewReport} />}
-      {page === 'coach' && <Coach sessions={sessions} messages={messages} setMessages={setMessages} times={coachTimes} setTimes={setCoachTimes} />}
+      {page === 'analysis' && <Analysis key={initial?.name ?? 'new'} initial={initial} complete={finish} liveComplete={finishLive} />}
+      {page === 'report' && <Report key={report.id} session={report} demo={demoMode || report.id.startsWith('sample-')} autoPlayAudio={autoPlayReportAudio} audioConsumed={() => setAutoPlayReportAudio(false)} history={() => { setHistoryExercise(report.exercise.name); go('history'); }} progress={() => { setProgressExercise(report.exercise.name); go('progress'); }} />}
+      {page === 'history' && <History sessions={sessions} initial={historyExercise} open={viewReport} demo={demoMode} />}
+      {page === 'progress' && <Progress sessions={sessions} initial={progressExercise} open={viewReport} demo={demoMode} />}
+      {page === 'coach' && <Coach sessions={sessions} messages={messages} setMessages={setMessages} times={coachTimes} setTimes={setCoachTimes} onAsk={demoMode ? undefined : askAssistant} demo={demoMode} />}
       {page === 'plan' && <Plan />}
       {page === 'settings' && <Settings profile={profile} save={setProfile} logout={() => go('auth')} avatar={avatar('size-16')} />}
     </main>

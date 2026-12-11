@@ -1,0 +1,75 @@
+"""Purpose: child-process entry point that runs one legacy coach headless.
+
+Usage: python -m app.cv.runner <exercise_key> <video> <options-json> <output-json>
+
+The legacy scripts ask questions with input() and open OpenCV windows. Here those
+calls are replaced, so the scripts (and their scoring rules) stay unmodified.
+A separate process also keeps their module-level state from leaking between jobs.
+"""
+import builtins
+import json
+import sys
+import traceback
+from contextlib import contextmanager
+from pathlib import Path
+
+import cv2
+
+from app.cv.base import json_safe
+from app.cv.registry import get_adapter
+
+
+# live.py turns this on: scripts then run in their webcam mode and their windows go to the browser.
+live = False
+show = None
+
+
+@contextmanager
+def headless(answers: dict[str, str]):
+    """Answer prompts by their text and disable every window call."""
+    if live:
+        answers = {**answers, "Input source": "webcam", "Camera index": "0"}
+
+    def fake_input(prompt: str = "") -> str:
+        for start, answer in answers.items():
+            if prompt.startswith(start):
+                return answer
+        raise RuntimeError(f"Unexpected prompt from legacy script: {prompt!r}")
+
+    originals = {name: getattr(cv2, name, None) for name in ("imshow", "waitKey", "destroyAllWindows")}
+    original_input = builtins.input
+    builtins.input = fake_input
+    cv2.imshow = show or (lambda *args: None)
+    cv2.destroyAllWindows = lambda: None
+    # waitKey(0) is only used by the end-of-video summary screens: press q there.
+    cv2.waitKey = lambda delay=0: ord("q") if delay == 0 else -1
+    try:
+        yield
+    finally:
+        builtins.input = original_input
+        for name, function in originals.items():
+            setattr(cv2, name, function)
+
+
+def check_video(path: str) -> bool:
+    capture = cv2.VideoCapture(path)
+    ok = capture.isOpened() and capture.read()[0]
+    capture.release()
+    return ok
+
+
+def main() -> None:
+    key, video, options, out = sys.argv[1:5]
+    try:
+        if not check_video(video):
+            payload = {"error_code": "video_unreadable"}
+        else:
+            payload = json_safe(get_adapter(key).run_native(Path(video), json.loads(options)))
+    except BaseException as exc:  # legacy code also raises SystemExit
+        traceback.print_exc()
+        payload = {"error_code": "analysis_failed", "message": f"{type(exc).__name__}: {exc}"}
+    Path(out).write_text(json.dumps(payload, allow_nan=False), encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()
