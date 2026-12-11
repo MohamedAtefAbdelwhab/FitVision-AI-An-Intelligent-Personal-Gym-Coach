@@ -10,7 +10,7 @@ Run the backend and frontend in separate terminals. Python 3.10 or newer is requ
 ```powershell
 cd backend
 py -3.13 -m venv .venv
-.\\.venv\\Scripts\\Activate.ps1
+.\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
 Copy-Item .env.example .env
 # Set DATABASE_URL and GEMINI_API_KEY in .env before starting the API.
