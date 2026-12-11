@@ -324,6 +324,7 @@ PHASE_LABELS = {
     "WAITING_FOR_TOP": "Waiting for top position",
     "GOING_DOWN": "Lowering",
     "GOING_UP": "Pushing up",
+    "LOCKOUT": "Lockout",
 }
 
 import base64

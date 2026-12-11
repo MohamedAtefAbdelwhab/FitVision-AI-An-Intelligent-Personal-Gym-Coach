@@ -11,3 +11,7 @@ node_modules/
 dist/
 __pycache__/
 *.py[cod]
+
+# Local analysis data and downloaded pose models.
+backend/tmp/
+*.task

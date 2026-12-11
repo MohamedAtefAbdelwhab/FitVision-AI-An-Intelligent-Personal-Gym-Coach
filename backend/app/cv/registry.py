@@ -2,8 +2,8 @@
 from app.cv.exercises.abs_side_bend.adapter import AbsSideBendAdapter
 from app.cv.exercises.bent_over_row.adapter import BentOverRowAdapter
 from app.cv.exercises.biceps_curl.adapter import BicepsCurlAdapter
-from app.cv.exercises.push_up.adapter import PushUpAdapter
 from app.cv.exercises.lateral_raise.adapter import LateralRaiseAdapter
+from app.cv.exercises.push_up.adapter import PushUpAdapter
 from app.cv.exercises.shoulder_press.adapter import ShoulderPressAdapter
 from app.cv.exercises.tricep.adapter import TricepAdapter
 
@@ -13,9 +13,18 @@ EXERCISES = {
     "lateral_raise": ("Dumbbell Lateral Raise", LateralRaiseAdapter, True),
     "shoulder_press": ("Dumbbell Shoulder Press", ShoulderPressAdapter, True),
     "bent_over_row": ("Bent-Over Dumbbell Row", BentOverRowAdapter, True),
-    "tricep": ("Tricep", TricepAdapter, False),
-    "push_up": ("Push-up", PushUpAdapter, False),
+    "tricep": ("Tricep", TricepAdapter, True),
+    "push_up": ("Push-up", PushUpAdapter, True),
 }
+
+
+def get_adapter(key: str):
+    """Return a ready adapter, or None for unknown or not yet integrated exercises."""
+    entry = EXERCISES.get(key)
+    if entry is None or not entry[2]:
+        return None
+    return entry[1]()
+
 
 def exercise_catalog() -> list[dict[str, str]]:
     """Return only enabled public catalog metadata, never adapter classes."""
