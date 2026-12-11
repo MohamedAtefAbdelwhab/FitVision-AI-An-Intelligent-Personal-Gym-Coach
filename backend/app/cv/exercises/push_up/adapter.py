@@ -1,4 +1,4 @@
-"""Purpose: run the original Push-up coach headless; scoring stays in legcy.py."""
+"""Purpose: run the original Push-up coach headless; scoring stays in legacy.py."""
 import os
 import runpy
 from pathlib import Path

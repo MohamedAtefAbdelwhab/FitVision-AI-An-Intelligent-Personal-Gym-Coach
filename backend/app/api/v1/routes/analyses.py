@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Respon
 from pydantic import BaseModel, Field
 
 from app.api.v1.routes.exercises import EXERCISE_BY_KEY
+from app.cv.contracts import MistakeResult, RepResult
 from app.core.config import settings
 
 router = APIRouter()
@@ -31,20 +32,6 @@ class CurrentUser(BaseModel):
     """Minimal authenticated-user shape; the auth owner supplies the provider."""
 
     id: str
-
-
-class RepResult(BaseModel):
-    rep: int
-    score: float | None = None
-    comments: list[str] = Field(default_factory=list)
-    rule_scores: dict[str, float | None] = Field(default_factory=dict)
-    details: dict[str, Any] = Field(default_factory=dict)
-
-
-class MistakeResult(BaseModel):
-    code: str
-    message: str
-    occurrences: int = Field(ge=0)
 
 
 class AnalysisResponse(BaseModel):

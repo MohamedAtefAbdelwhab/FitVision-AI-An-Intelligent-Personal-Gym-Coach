@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+from collections import defaultdict, deque
 from functools import lru_cache
+from threading import Lock
+from time import monotonic
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field, field_validator
@@ -19,6 +22,23 @@ from app.schemas.assistant import AssistantReply, FitnessContextFact
 from app.services.analysis_service import AnalysisService
 
 router = APIRouter()
+_AI_REQUESTS: dict[str, deque[float]] = defaultdict(deque)
+_AI_REQUESTS_LOCK = Lock()
+_AI_RATE_LIMIT = 20
+_AI_RATE_WINDOW_SECONDS = 60
+
+
+def _enforce_ai_rate_limit(user_id: str) -> None:
+    """Bound paid AI/TTS requests per account in the current API process."""
+    now = monotonic()
+    with _AI_REQUESTS_LOCK:
+        requests = _AI_REQUESTS[user_id]
+        while requests and now - requests[0] >= _AI_RATE_WINDOW_SECONDS:
+            requests.popleft()
+        if len(requests) >= _AI_RATE_LIMIT:
+            retry_after = max(1, int(_AI_RATE_WINDOW_SECONDS - (now - requests[0])))
+            raise HTTPException(status_code=429, detail="AI request limit reached. Try again shortly.", headers={"Retry-After": str(retry_after)})
+        requests.append(now)
 
 
 class WorkoutReportResponse(BaseModel):
@@ -41,6 +61,12 @@ class AssistantRequest(BaseModel):
         if not value:
             raise ValueError("Question must not be blank")
         return value
+
+
+class WorkoutAudioRequest(BaseModel):
+    """The exact report transcript already shown to the user and ready for TTS."""
+
+    spoken_text: str = Field(min_length=1, max_length=4000)
 
 
 @lru_cache(maxsize=1)
@@ -74,9 +100,9 @@ def _analysis_facts(analysis: AnalysisResponse) -> AnalysisFacts:
         evidence.append(EvidenceFact(
             id="overall_score", statement=f"درجة الأداء المسجلة: {analysis.overall_score:g} من 100"
         ))
-    for mistake in analysis.mistakes:
+    for index, mistake in enumerate(analysis.mistakes):
         evidence.append(EvidenceFact(
-            id=f"mistake_{mistake.code}"[:80],
+            id=f"mistake_{index}_{mistake.code}"[:80],
             statement=f"رصد تحليل الحركة الملاحظة التالية {mistake.occurrences} مرة: {mistake.message}",
             coaching_cue=mistake.message,
         ))
@@ -130,6 +156,7 @@ async def create_workout_report(
 ) -> WorkoutReportResponse:
     """Generate a structured Egyptian Arabic report from one owned, completed analysis."""
     analysis = await _completed_analysis(analysis_id, user, analysis_service)
+    _enforce_ai_rate_limit(user.id)
     facts = _analysis_facts(analysis)
     try:
         report_service = await asyncio.to_thread(get_report_service)
@@ -146,19 +173,18 @@ async def create_workout_report(
 @router.post("/reports/{analysis_id}/audio", response_class=Response)
 async def create_workout_report_audio(
     analysis_id: str,
+    request: WorkoutAudioRequest,
     user: CurrentUser = Depends(get_current_user),
     analysis_service: AnalysisService = Depends(get_analysis_service),
 ) -> Response:
     """Generate and return a WAV explanation, based only on the owned saved analysis."""
     analysis = await _completed_analysis(analysis_id, user, analysis_service)
-    facts = _analysis_facts(analysis)
+    _enforce_ai_rate_limit(user.id)
     try:
-        report_service = await asyncio.to_thread(get_report_service)
-        report = await asyncio.to_thread(report_service.generate, facts)
         from app.integrations.gemini_tts import GeminiTTSClient
 
         audio = await asyncio.to_thread(
-            GeminiTTSClient().synthesize_wav, report_service.spoken_text(report)
+            GeminiTTSClient().synthesize_wav, request.spoken_text
         )
     except Exception as exc:
         raise _gemini_error(exc) from exc
@@ -176,6 +202,7 @@ async def ask_fitness_assistant(
     analysis_service: AnalysisService = Depends(get_analysis_service),
 ) -> AssistantReply:
     """Answer a question using general guidance and a small, user-scoped analysis history."""
+    _enforce_ai_rate_limit(user.id)
     history = await analysis_service.list_for_user(
         user_id=user.id, limit=10, offset=0, exercise_key=None
     )

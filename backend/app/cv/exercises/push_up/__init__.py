@@ -1,1 +1,1 @@
-"""Purpose: reserve the Push-up exercise slot until its owner's implementation is uploaded."""
+"""Purpose: package the existing Push-up CV implementation and its API adapter."""
