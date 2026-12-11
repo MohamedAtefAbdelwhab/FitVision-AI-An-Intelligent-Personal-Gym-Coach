@@ -1,6 +1,4 @@
-Python
-Pushup
- · PY
+
 """Push-Up Form Coach
  
 Rule-based rep coach using MediaPipe Pose Landmarker (no ML training, no datasets).
