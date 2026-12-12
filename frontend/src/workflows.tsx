@@ -112,6 +112,7 @@ export function Analysis({ initial, complete, liveComplete }: { initial: Exercis
   const [drag, setDrag] = useState(false);
   const [progress, setProgress] = useState(0);
   const [analysisStatus, setAnalysisStatus] = useState('');
+  const [analysisElapsed, setAnalysisElapsed] = useState(0);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [analysisId, setAnalysisId] = useState('');
   const [recording, setRecording] = useState(false);
@@ -132,6 +133,11 @@ export function Analysis({ initial, complete, liveComplete }: { initial: Exercis
     const timer = window.setInterval(() => setProgress(value => Math.min(100, value + 5)), 165);
     return () => window.clearInterval(timer);
   }, [step, demo]);
+  useEffect(() => {
+    if (step !== 3 || !isSubmitting || demo) return;
+    const timer = window.setInterval(() => setAnalysisElapsed(value => value + 1), 1000);
+    return () => window.clearInterval(timer);
+  }, [step, isSubmitting, demo]);
   useEffect(() => { if (recording && camera.current) camera.current.srcObject = stream.current; }, [recording]);
   useEffect(() => () => {
     cameraRequest.current++;
@@ -143,6 +149,7 @@ export function Analysis({ initial, complete, liveComplete }: { initial: Exercis
     if (!exercise || !file || isSubmitting) return;
     setError('');
     setDemo(false);
+    setAnalysisElapsed(0);
     setIsSubmitting(true);
     setAnalysisStatus('Uploading video…');
     changeStep(3);
@@ -150,7 +157,11 @@ export function Analysis({ initial, complete, liveComplete }: { initial: Exercis
       let result = await api.createAnalysis(file, exercise.key);
       setAnalysisId(result.analysis_id);
       for (let attempt = 0; result.status !== 'completed' && result.status !== 'failed' && attempt < 300; attempt++) {
-        setAnalysisStatus(result.status === 'queued' ? 'Waiting for the analysis worker…' : 'Analyzing the workout video…');
+        setAnalysisStatus(result.status === 'queued'
+          ? attempt >= 5
+            ? 'Still queued. Check that the analysis worker is running in a separate backend terminal.'
+            : 'Video uploaded. Waiting for the analysis worker…'
+          : 'Analyzing the workout video…');
         await new Promise(resolve => window.setTimeout(resolve, 2000));
         result = await api.getAnalysis(result.analysis_id);
       }
@@ -222,7 +233,7 @@ export function Analysis({ initial, complete, liveComplete }: { initial: Exercis
         </div><div className="flex min-w-0 flex-col items-center justify-center gap-3 overflow-hidden rounded-xl border border-stroke bg-base p-3">{recording ? <><video ref={camera} autoPlay playsInline muted className="max-h-56 w-full rounded-lg" /><Badge tone="orange">Recording</Badge></> : url && file ? <><video key={url} src={url} controls playsInline className="max-h-56 w-full rounded-lg" onError={() => setError('This browser can’t preview the video format. Try MP4 or WebM.')} /><span className="max-w-full break-all text-center text-muted">{file.name} · {(file.size / 1024 / 1024).toFixed(2)} MB</span><div className="flex flex-wrap items-center justify-center gap-2"><Badge>Loaded locally · 100%</Badge><Button variant="ghost" onClick={() => { setFile(null); setError(''); }}>Remove video</Button></div></> : demo && exercise ? <div className="text-center"><div className="h-36"><ExerciseArt index={exercises.indexOf(exercise)} /></div><Badge>Sample session selected</Badge></div> : <p className="p-4 text-center text-muted">Your video preview will appear here.</p>}</div></div>
         {error && <p className="mb-4 text-warning" role="alert">{error}</p>}<div className="flex flex-wrap gap-2"><Button icon="left" disabled={recording || cameraPending || isSubmitting} onClick={() => changeStep(1)}>Back</Button><Button variant="primary" icon="scan" disabled={(!file && !demo) || recording || cameraPending || isSubmitting} onClick={() => { if (demo) { setProgress(0); setAnalysisStatus(''); changeStep(3); } else void submitVideo(); }}>{demo ? 'Run sample preview' : 'Upload and analyze'}</Button></div>
       </>}
-      {step === 3 && exercise && <><p className="mt-1 text-muted">{demo ? 'This sample is illustrative and is not based on your video.' : analysisId ? `Analysis ID: ${analysisId}` : 'Your upload is being sent to the backend.'}</p><div className="my-5 grid gap-4 md:grid-cols-2"><div className="flex min-h-52 items-center justify-center rounded-xl border border-stroke bg-base p-3">{url ? <video src={url} controls playsInline aria-label="Local workout video" className="max-h-60 w-full rounded-xl" /> : <Orb className="h-44 w-full max-w-sm" />}</div><div className="rounded-xl border border-stroke bg-base p-4">{demo ? <><div className="mb-2 flex justify-between"><span>Sample progress</span><span className="text-accent">{progress}%</span></div><progress aria-label="Sample progress" value={progress} max={100} className="mb-3 h-2 w-full overflow-hidden rounded-full bg-raised [&::-webkit-progress-bar]:bg-raised [&::-webkit-progress-value]:bg-[#a664fd] [&::-moz-progress-bar]:bg-[#a664fd]" /><ol className="space-y-3">{processingSteps.map((item, i) => <li key={item} className={`flex items-center gap-2 ${i > stage ? 'text-muted' : 'text-accent'}`}><Icon name={i < stage ? 'check' : i === stage ? 'activity' : 'clock'} size={16} />{item}<span className="ml-auto text-sm">{i < stage ? 'Done' : i === stage ? 'In progress' : 'Waiting'}</span></li>)}</ol></> : <div role="status" className="flex min-h-40 flex-col items-center justify-center gap-3 text-center"><span className="size-8 animate-spin rounded-full border-2 border-accent border-t-transparent" /><p>{analysisStatus || 'Waiting for the backend…'}</p>{isSubmitting && <p className="text-sm text-muted">Keep this page open while the worker processes the video.</p>}</div>}</div></div>{error && <p className="mb-4 text-warning" role="alert">{error}</p>}<div className="flex flex-wrap gap-2"><Button icon="left" disabled={isSubmitting} onClick={() => changeStep(2)}>Back to video</Button>{demo && <Button variant="primary" disabled={progress < 100} onClick={() => complete(exercise)}>View sample report <Icon name="right" size={16} /></Button>}{error && !demo && file && <Button variant="primary" icon="refresh" disabled={isSubmitting} onClick={() => void submitVideo()}>Try upload again</Button>}</div></>}
+      {step === 3 && exercise && <><p className="mt-1 text-muted">{demo ? 'This sample is illustrative and is not based on your video.' : analysisId ? `Analysis ID: ${analysisId}` : 'Your upload is being sent to the backend.'}</p><div className="my-5 grid gap-4 md:grid-cols-2"><div className="flex min-h-52 items-center justify-center rounded-xl border border-stroke bg-base p-3">{url ? <video src={url} controls playsInline aria-label="Local workout video" className="max-h-60 w-full rounded-xl" /> : <Orb className="h-44 w-full max-w-sm" />}</div><div className="rounded-xl border border-stroke bg-base p-4">{demo ? <><div className="mb-2 flex justify-between"><span>Sample progress</span><span className="text-accent">{progress}%</span></div><progress aria-label="Sample progress" value={progress} max={100} className="mb-3 h-2 w-full overflow-hidden rounded-full bg-raised [&::-webkit-progress-bar]:bg-raised [&::-webkit-progress-value]:bg-[#a664fd] [&::-moz-progress-bar]:bg-[#a664fd]" /><ol className="space-y-3">{processingSteps.map((item, i) => <li key={item} className={`flex items-center gap-2 ${i > stage ? 'text-muted' : 'text-accent'}`}><Icon name={i < stage ? 'check' : i === stage ? 'activity' : 'clock'} size={16} />{item}<span className="ml-auto text-sm">{i < stage ? 'Done' : i === stage ? 'In progress' : 'Waiting'}</span></li>)}</ol></> : <div role="status" className="flex min-h-40 flex-col items-center justify-center gap-3 text-center"><span className="size-8 animate-spin rounded-full border-2 border-accent border-t-transparent" /><p>{analysisStatus || 'Waiting for the backend…'}</p>{isSubmitting && <p className="text-sm text-muted">Elapsed: {Math.floor(analysisElapsed / 60)}:{String(analysisElapsed % 60).padStart(2, '0')}</p>}{isSubmitting && <p className="text-sm text-muted">Keep this page open while the worker processes the video.</p>}</div>}</div></div>{error && <p className="mb-4 text-warning" role="alert">{error}</p>}<div className="flex flex-wrap gap-2"><Button icon="left" disabled={isSubmitting} onClick={() => changeStep(2)}>Back to video</Button>{demo && <Button variant="primary" disabled={progress < 100} onClick={() => complete(exercise)}>View sample report <Icon name="right" size={16} /></Button>}{error && !demo && file && <Button variant="primary" icon="refresh" disabled={isSubmitting} onClick={() => void submitVideo()}>Try upload again</Button>}</div></>}
     </section></>;
 }
 
@@ -275,7 +286,7 @@ export function Plan() {
 }
 
 export type Profile = { name: string; email: string; goal: string; reminders: boolean; summaries: boolean; avatar: string };
-export function Settings({ profile, save, logout, avatar }: { profile: Profile; save: (profile: Profile) => void; logout: () => void; avatar: ReactNode }) {
+export function Settings({ profile, save, logout, avatar, demo = false }: { profile: Profile; save: (profile: Profile) => void; logout: () => void; avatar: ReactNode; demo?: boolean }) {
   const [draft, setDraft] = useState(profile);
   const [notice, setNotice] = useState('');
   const [security, setSecurity] = useState(false);
@@ -289,10 +300,10 @@ export function Settings({ profile, save, logout, avatar }: { profile: Profile; 
     reader.onerror = () => setNotice('This image could not be read. Try a different file.');
     reader.readAsDataURL(file);
   }
-  return <><PageTitle title="Profile & settings" description="Update your demo profile, fitness preferences, and notification settings." /><form onSubmit={submit} className="grid max-w-5xl gap-4 xl:grid-cols-2">
+  return <><PageTitle title="Profile & settings" description="Manage your profile and FitVision account preferences." /><form onSubmit={submit} className="grid max-w-5xl gap-4 xl:grid-cols-2">
   <section className={`${panel} p-5 sm:p-6`}><h2 className="font-display text-2xl font-semibold">Personal information</h2><div className="my-4 flex flex-wrap items-center gap-4">{draft.avatar && draft.avatar !== profile.avatar ? <img src={draft.avatar} className="size-16 rounded-full object-cover" alt="Selected profile picture" onError={event => { event.currentTarget.hidden = true; setNotice('Could not preview this image.'); }} /> : avatar}<label className="relative inline-flex min-h-11 cursor-pointer items-center rounded-lg border border-stroke bg-raised px-3 font-semibold text-accent focus-within:outline-2 focus-within:outline-accent">Choose profile picture<input type="file" accept="image/*" className="sr-only" aria-label="Choose profile picture" onChange={e => selectAvatar(e.target.files?.[0])} /></label></div><div className="grid gap-4"><label className="grid gap-2">Full name<input className={field} value={draft.name} onChange={e => setDraft({ ...draft, name: e.target.value })} required maxLength={60} /></label><label className="grid gap-2">Email address<input className={field} type="email" value={draft.email} onChange={e => setDraft({ ...draft, email: e.target.value })} required /></label></div></section>
   <section className={`${panel} p-5 sm:p-6`}><h2 className="font-display text-2xl font-semibold">Fitness preferences</h2><label className="my-4 grid gap-2">Primary goal<select className={field} value={draft.goal} onChange={e => setDraft({ ...draft, goal: e.target.value })}>{['Improve exercise form', 'Build strength', 'Train consistently'].map(goal => <option key={goal}>{goal}</option>)}</select></label><h2 className="font-display text-2xl font-semibold">Notifications</h2>{([['reminders','Workout reminders'],['summaries','Weekly progress summaries']] as const).map(([key,label]) => <label key={key} className="flex min-h-11 items-center gap-3"><input type="checkbox" checked={draft[key]} className="size-4 accent-violet-500" onChange={e => setDraft({ ...draft, [key]: e.target.checked })} />{label}</label>)}</section>
-  <section className={`${panel} p-5 sm:p-6 xl:col-span-2`}><h2 className="font-display text-2xl font-semibold">Account & security</h2><p className="mt-1 mb-3 text-muted">This preview is not connected to an account or notification service.</p><div className="flex flex-wrap gap-2"><button ref={securityButton} type="button" aria-haspopup="dialog" className="inline-flex min-h-11 items-center gap-2 rounded-lg border border-stroke bg-raised px-4 font-semibold text-accent" onClick={() => setSecurity(true)}><Icon name="settings" size={16} /> Security settings</button><Button icon="logout" onClick={logout}>Log out to demo sign-in</Button></div></section>
+  <section className={`${panel} p-5 sm:p-6 xl:col-span-2`}><h2 className="font-display text-2xl font-semibold">Account & security</h2><p className="mt-1 mb-3 text-muted">{demo ? 'You are exploring sample data without an account.' : 'Sign-in is connected. Profile edits, password changes, and notifications are not saved yet.'}</p><div className="flex flex-wrap gap-2"><button ref={securityButton} type="button" aria-haspopup="dialog" className="inline-flex min-h-11 items-center gap-2 rounded-lg border border-stroke bg-raised px-4 font-semibold text-accent" onClick={() => setSecurity(true)}><Icon name="settings" size={16} /> Security settings</button><Button icon="logout" onClick={logout}>{demo ? 'Return to sign in' : 'Sign out'}</Button></div></section>
   <div className="flex flex-wrap items-center gap-3 xl:col-span-2"><Button type="submit" variant="primary" icon="check">Save preview changes</Button><p role="status" className="text-accent">{notice}</p></div>
-  </form>{security && <Dialog title="Security settings" close={() => { setSecurity(false); requestAnimationFrame(() => securityButton.current?.focus()); }}><p className="text-muted">Password changes, sign-in methods, and active sessions aren’t available in the UI prototype. No account or credentials are stored.</p></Dialog>}</>;
+  </form>{security && <Dialog title="Security settings" close={() => { setSecurity(false); requestAnimationFrame(() => securityButton.current?.focus()); }}><p className="text-muted">{demo ? 'This preview has no signed-in account.' : 'Your session is managed securely by FitVision. Password changes, Google linking, and active-session management are not available in the UI yet.'}</p></Dialog>}</>;
 }

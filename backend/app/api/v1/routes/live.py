@@ -7,29 +7,26 @@ import asyncio
 import json
 import time
 
-from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect, WebSocketException
+from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
 
+from app.api.dependencies import get_current_websocket_user
 from app.cv.live_session import LiveSession
-from app.services.analysis_store import SqliteAnalysisStore
+from app.models import User
+from app.services.analysis_store import PostgresAnalysisStore
 
 router = APIRouter()
 MAX_SECONDS = 600
 MAX_FRAME_BYTES = 1_000_000
 
 
-def get_live_user() -> str:
-    """Return the user id. Rejects everyone until real authentication is connected."""
-    raise WebSocketException(code=1008, reason="Authentication is not configured")
-
-
-def get_live_store() -> SqliteAnalysisStore:
-    return SqliteAnalysisStore()
+def get_live_store() -> PostgresAnalysisStore:
+    return PostgresAnalysisStore()
 
 
 @router.websocket("/{exercise_key}")
 async def live_analysis(websocket: WebSocket, exercise_key: str,
-                        user_id: str = Depends(get_live_user),
-                        store: SqliteAnalysisStore = Depends(get_live_store)) -> None:
+                        user: User = Depends(get_current_websocket_user),
+                        store: PostgresAnalysisStore = Depends(get_live_store)) -> None:
     try:
         session = LiveSession(exercise_key, dict(websocket.query_params))
     except ValueError as exc:
@@ -58,7 +55,7 @@ async def live_analysis(websocket: WebSocket, exercise_key: str,
             result = json.loads(data)
             if "error_code" not in result:
                 result["analysis_id"] = await asyncio.to_thread(
-                    store.save_completed, user_id, exercise_key, session.options, result)
+                    store.save_completed, str(user.id), exercise_key, session.options, result)
             await websocket.send_json(result)
             return
 

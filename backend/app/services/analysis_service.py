@@ -1,6 +1,5 @@
 """Purpose: user-scoped analysis operations used by the analyses API routes."""
 import asyncio
-import json
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -9,15 +8,19 @@ from fastapi import HTTPException
 
 from app.api.v1.routes.analyses import AnalysisResponse
 from app.cv.registry import get_adapter
-from app.services.analysis_store import SqliteAnalysisStore
+from app.services.analysis_store import PostgresAnalysisStore
 
 
-def _time(value: float | None) -> datetime | None:
-    return None if value is None else datetime.fromtimestamp(value, timezone.utc)
+def _time(value: datetime | float | None) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    return datetime.fromtimestamp(value, timezone.utc)
 
 
 def to_response(row: dict[str, Any]) -> AnalysisResponse:
-    result = json.loads(row["result"]) if row["result"] else {}
+    result = dict(row["result"] or {})
     result.pop("exercise_key", None)
     return AnalysisResponse(
         analysis_id=row["id"], exercise_key=row["exercise_key"], status=row["status"],
@@ -26,8 +29,8 @@ def to_response(row: dict[str, Any]) -> AnalysisResponse:
 
 
 class AnalysisService:
-    def __init__(self, store: SqliteAnalysisStore | None = None) -> None:
-        self.store = store or SqliteAnalysisStore()
+    def __init__(self, store: PostgresAnalysisStore | None = None) -> None:
+        self.store = store or PostgresAnalysisStore()
 
     async def is_analysis_available(self, *, exercise_key: str) -> bool:
         adapter = get_adapter(exercise_key)

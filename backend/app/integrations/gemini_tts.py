@@ -2,8 +2,11 @@
 import base64
 
 from google import genai
+from google.genai import types
 
 from app.core.config import settings
+
+REQUEST_TIMEOUT_MS = 45_000
 
 
 class GeminiTTSClient:
@@ -13,7 +16,10 @@ class GeminiTTSClient:
         key = api_key or settings.gemini_api_key
         if not key:
             raise RuntimeError("GEMINI_API_KEY is not configured")
-        self._client = genai.Client(api_key=key, http_options={"api_version": "v1beta"})
+        self._client = genai.Client(
+            api_key=key,
+            http_options=types.HttpOptions(api_version="v1beta", timeout=REQUEST_TIMEOUT_MS),
+        )
         self._model = model or settings.gemini_tts_model
 
     def synthesize_wav(self, text: str, voice: str | None = None) -> bytes:
