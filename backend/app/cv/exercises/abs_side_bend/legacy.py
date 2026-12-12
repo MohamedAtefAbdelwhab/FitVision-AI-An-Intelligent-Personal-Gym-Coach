@@ -1,13 +1,16 @@
 """
-ABS Side-Bend Form Coach (3D, any camera angle)
+ABS One-Side Bend Form Coach (3D, any camera angle)
 
-Rule-based rep coach using MediaPipe Pose Landmarker 3D world landmarks
-(meters, hip-centred), so every measurement is independent of where the
-camera is placed. No classifier, no exercise dataset. One rep = one bend to the LEFT + one bend to the RIGHT
-(either order). A bend whose partner never comes is scored on its own, and
-leaning forward instead of bending sideways is scored as a bad attempt. Each completed rep gets a 0-100 form score and English
-feedback. Reps below 60% are flagged immediately. The final video score is
-the average of the scored reps.
+Rule-based rep coach using MediaPipe Pose Landmarker 3D world landmarks.
+One rep = from upright, bend to the WORKING side, then come back upright.
+Choose the working side at start-up: left, right, or auto (the first clear
+bend decides). Bending to the other side is never counted as a rep.
+
+Rules: bend depth, full return, controlled tempo, same range every rep,
+hips still and level, shoulders in line, no twisting, no forward/back lean.
+
+FILM FROM THE FRONT, with the legs visible. Forward bending, knee bending,
+stepping, hips swaying and the weight drifting are measured in the picture.
 
 Press q in the video window to stop and see the summary.
 Summary screen keys: n = next page, p = previous page, q = close.
@@ -31,8 +34,8 @@ from mediapipe.tasks.python import vision
 # CONFIGURATION
 # ==========================================
 
-EXERCISE_NAME = "ABS SIDE BEND"
-WINDOW_NAME = "ABS Side-Bend Form Coach"
+EXERCISE_NAME = "ABS ONE-SIDE BEND"
+WINDOW_NAME = "ABS One-Side Bend Coach"
 CAMERA_VIEW = "3D"
 
 MODEL_PATH = Path(__file__).resolve().parent / "pose_landmarker_lite.task"
@@ -81,16 +84,12 @@ AXIS_TAU = 0.5                  # seconds
 AXIS_FLIP_DOT = -0.2            # raw axis this far from the smoothed one = label swap
 AXIS_RESET_GAP = 1.0            # seconds without a valid pose -> start the axis over
 
-# Wobbles that are BOTH shallow and short are ignored (not a bad bend)
-MIN_BEND_DEG = 6.0
-NOISE_MAX_DEPTH = MIN_BEND_DEG
-NOISE_MAX_DURATION = 0.6        # seconds
-MIN_BEND_DURATION = 0.45        # any movement shorter than this is a wobble (return overshoot)
-# Return overshoot: a small swing to the other side right after a much deeper bend
-OVERSHOOT_MAX_GAP = 0.4         # seconds between the two movements
-OVERSHOOT_MAX_DEPTH = 12.0      # degrees
-OVERSHOOT_RATIO = 0.4           # shallower than this fraction of the previous bend
-PAIR_TIMEOUT = 8.0              # seconds to wait for the opposite bend before scoring one alone
+# One-side rep detection (degrees toward the working side)
+MIN_BEND_DEG = 6.0              # smaller movements are not reps
+REVERSAL_DEG = 4.0              # change of direction that means "coming back" / "going again"
+MIN_BEND_DURATION = 0.6         # seconds; anything shorter is a wobble
+WRONG_SIDE_DEG = 10.0           # lean to the non-working side that triggers a warning
+AUTO_LOCK_DEG = 8.0             # "auto": first bend this deep chooses the working side
 
 # Leaning forward instead of bending sideways
 FWD_EVENT_START = 25.0          # degrees of forward/back lean ...
@@ -116,12 +115,27 @@ HIP_TILT_RATIO_RAMP = (1.60, 1.10)    # pelvis roll / bend depth
 HIP_SHIFT_RAMP = (0.55, 0.35)         # torso lengths, hips relative to the feet
 TWIST_RAMP = (60.0, 35.0)             # degrees of shoulders-vs-hips rotation
 FORWARD_LEAN_RAMP = (85.0, 55.0)      # degrees of forward/back lean during a side bend
-SYMMETRY_MAX_DIFF = 0.75              # left/right depth difference that scores 0
-SYMMETRY_FULL_DIFF = 0.25             # difference that still scores 100
+RETURN_RAMP = (0.60, 0.20)            # lean left over at the end / bend depth
+TEMPO_RAMP = (0.7, 1.5)               # seconds for the whole rep (down + up)
+CONSISTENCY_RAMP = (0.55, 0.20)       # depth difference from your earlier reps
 
 # How hard the WEAKEST rule pulls the whole score down.
 # final = weighted_average * (FLOOR + (1 - FLOOR) * weakest_rule_score)
 WEAKEST_RULE_FLOOR = 0.35
+
+# Picture-based rules (front view). Each value is a change from your own upright
+# pose, so camera distance does not matter. (value scoring 0, value scoring 100)
+TORSO_DROP_RAMP = (0.18, 0.08)        # torso looks shorter = bending forward
+KNEE_DROP_RAMP = (0.10, 0.04)         # hips get lower = bending the knees
+SWAY_RAMP = (0.16, 0.08)              # hips slide sideways, in torso lengths
+FEET_RAMP = (0.30, 0.12)              # stance width changes, in torso lengths
+ARM_IN_RAMP = (0.60, 0.30)            # weight hand moves in front of the body
+ELBOW_RAMP = (50.0, 25.0)             # degrees of elbow bend on the weight arm
+FRONT_VIEW_MIN_WIDTH = 0.40           # shoulder width / torso; below = not front view
+WRONG_SIDE_SCORE = 25.0
+RAW_2D = ("torso2d", "width2d", "leg2d", "hip_x", "stance", "reach_l", "reach_r")
+MISTAKE_KEYS = ("torso_drop", "knee_drop", "sway", "feet",
+                "arm_in_l", "arm_in_r", "elbow_l", "elbow_r")
 
 
 def live_limit(ramp):
@@ -156,9 +170,12 @@ def get_setup():
         video_path = input("Video file path: ").strip().strip('"').strip("'")
         camera_index = None
 
-    print(f"Setup: {source_kind} | {CAMERA_VIEW} view")
+    side = ask_choice(
+        "Working side (your body's side)", ["left", "right", "auto"], "auto"
+    )
+    print(f"Setup: {source_kind} | {CAMERA_VIEW} view | side: {side}")
     print(f"Per-rep alert threshold: below {ALERT_THRESHOLD:.0f}%")
-    return source_kind, camera_index, video_path
+    return source_kind, camera_index, video_path, side
 
 
 # ==========================================
@@ -359,6 +376,72 @@ def frame_features(world, image_landmarks, axis, now_s):
     }
 
 
+def picture_features(landmarks, width, height):
+    """Raw 2D measurements in pixels. None when that body part is not visible."""
+    def point(i):
+        if visibility(landmarks, i) < 0.5:
+            return None
+        return np.array([landmarks[i].x * width, landmarks[i].y * height])
+
+    out = dict.fromkeys(RAW_2D + ("elbow_l", "elbow_r"))
+    ls, rs, lh, rh = point(11), point(12), point(23), point(24)
+    if any(p is None for p in (ls, rs, lh, rh)):
+        return out
+    shoulder, hip = (ls + rs) / 2, (lh + rh) / 2
+    out["torso2d"] = float(np.linalg.norm(shoulder - hip))
+    out["width2d"] = float(abs(ls[0] - rs[0])) / max(out["torso2d"], 1e-6)
+
+    feet = (point(27), point(28))
+    ends = feet if all(p is not None for p in feet) else (point(25), point(26))
+    if all(p is not None for p in ends):          # ankles, or knees if cut off
+        base = (ends[0] + ends[1]) / 2
+        out["leg2d"] = float(base[1] - hip[1])
+        out["hip_x"] = float(hip[0] - base[0])
+        out["stance"] = float(abs(ends[0][0] - ends[1][0]))
+
+    for tag, ids, hip_side in (("l", (11, 13, 15), lh), ("r", (12, 14, 16), rh)):
+        a, b, c = (point(i) for i in ids)
+        if c is not None:
+            out["reach_" + tag] = float((c[0] - hip[0]) * np.sign(hip_side[0] - hip[0]))
+        if a is not None and b is not None and c is not None:
+            u, v = a - b, c - b
+            cos = float(u @ v) / max(float(np.linalg.norm(u) * np.linalg.norm(v)), 1e-6)
+            out["elbow_" + tag] = 180.0 - math.degrees(math.acos(np.clip(cos, -1, 1)))
+    return out
+
+
+def picture_mistakes(row, reference):
+    """Change from the upright pose. None = cannot be judged."""
+    out = dict.fromkeys(MISTAKE_KEYS)
+    torso = reference.median("torso2d")
+    width = reference.median("width2d")
+    if not torso or width is None or width < FRONT_VIEW_MIN_WIDTH:
+        return out
+
+    def usual(key):
+        now, base = row.get(key), reference.median(key)
+        return (None, None) if now is None or base is None else (now, base)
+
+    now, base = usual("torso2d")
+    if now is not None:
+        out["torso_drop"] = max(0.0, 1.0 - now / base)
+    now, base = usual("leg2d")
+    if now is not None and base > 0:
+        out["knee_drop"] = max(0.0, 1.0 - now / base)
+    now, base = usual("hip_x")
+    if now is not None:
+        out["sway"] = abs(now - base) / torso
+    now, base = usual("stance")
+    if now is not None:
+        out["feet"] = abs(now - base) / torso
+    for tag in ("l", "r"):
+        now, base = usual("reach_" + tag)
+        if now is not None and base > 0:
+            out["arm_in_" + tag] = max(0.0, 1.0 - now / base)
+        out["elbow_" + tag] = row.get("elbow_" + tag)
+    return out
+
+
 # ==========================================
 # NEUTRAL REFERENCE (rolling, automatic)
 # ==========================================
@@ -371,7 +454,7 @@ class NeutralReference:
     def __init__(self):
         self.values = {k: deque(maxlen=NEUTRAL_WINDOW)
                        for k in ("side_lean", "forward_lean", "twist", "hip_offset",
-                                 "hip_roll", "shoulder_tilt_relative")}
+                                 "hip_roll", "shoulder_tilt_relative") + RAW_2D}
 
     @property
     def ready(self):
@@ -379,7 +462,7 @@ class NeutralReference:
 
     def update(self, row):
         for key, queue in self.values.items():
-            if row[key] is not None:
+            if row.get(key) is not None:
                 queue.append(row[key])
 
     def median(self, key):
@@ -406,6 +489,7 @@ def calculate_metrics(row, reference):
         "hip_shift": hip_shift,                       # None when ankles are not visible
         "forward_lean": angle_difference(row["forward_lean"], forward_ref),
         "twist": angle_difference(row["twist"], twist_ref),
+        **picture_mistakes(row, reference),
     }
 
 
@@ -438,111 +522,67 @@ class MetricSmoother:
 # REP SCORING
 # ==========================================
 
-SIDE_LABEL = {"LEFT BEND": "left", "RIGHT BEND": "right"}
-
 # (rule name, stat key, weight, ramp, English cue when missed)
 RULES = [
     ("bend_depth", "depth", 0.30, DEPTH_RAMP,
-     "Bend further; slide your hand down your leg."),
-    ("hip_shift", "hip_shift", 0.15, HIP_SHIFT_RAMP,
+     "Bend further to your working side."),
+    ("full_return", "return_ratio", 0.15, RETURN_RAMP,
+     "Come all the way back upright before the next rep."),
+    ("tempo", "duration", 0.10, TEMPO_RAMP,
+     "Slow down; bend and return with control."),
+    ("consistency", "depth_change", 0.10, CONSISTENCY_RAMP,
+     "Keep the same range on every rep."),
+    ("no_forward_bend", "torso_drop", 0.12, TORSO_DROP_RAMP,
+     "You are bending forward; bend straight to the side."),
+    ("straight_knees", "knee_drop", 0.10, KNEE_DROP_RAMP,
+     "Keep your legs straight; do not squat or bend the knees."),
+    ("no_hip_sway", "sway", 0.10, SWAY_RAMP,
+     "Do not push your hips out; bend from the waist."),
+    ("feet_still", "feet", 0.08, FEET_RAMP,
+     "Keep your feet still."),
+    ("weight_beside_leg", "arm_in", 0.10, ARM_IN_RAMP,
+     "Slide the weight down the side of your leg, not in front."),
+    ("straight_arm", "elbow", 0.06, ELBOW_RAMP,
+     "Keep your weight arm straight."),
+    ("hip_shift", "hip_shift", 0.10, HIP_SHIFT_RAMP,
      "Keep your hips still; bend from your waist."),
-    ("hip_tilt", "hip_tilt_ratio", 0.10, HIP_TILT_RATIO_RAMP,
+    ("hip_tilt", "hip_tilt_ratio", 0.05, HIP_TILT_RATIO_RAMP,
      "Keep your hips level; avoid tipping the pelvis."),
-    ("shoulder_tilt", "shoulder_tilt", 0.10, SHOULDER_TILT_RAMP,
+    ("shoulder_tilt", "shoulder_tilt", 0.08, SHOULDER_TILT_RAMP,
      "Bend straight sideways; avoid dropping a shoulder."),
-    ("torso_twist", "twist", 0.10, TWIST_RAMP,
+    ("torso_twist", "twist", 0.06, TWIST_RAMP,
      "Keep your chest facing forward; avoid twisting."),
-    ("forward_lean", "forward_lean", 0.10, FORWARD_LEAN_RAMP,
+    ("forward_lean", "forward_lean", 0.06, FORWARD_LEAN_RAMP,
      "Stay in one plane; do not lean forward or back."),
 ]
-SYMMETRY_WEIGHT = 0.15
-SYMMETRY_COMMENT = "Bend equally to both sides; one side is shallower."
-
-STAT_KEYS = ("depth", "shoulder_tilt", "hip_tilt", "hip_shift", "forward_lean", "twist")
 
 
-def score_rep(left, right):
-    """left / right: per-side stat dicts, or None when that side was not done.
-    A value of None inside a dict means the rule could not be measured
-    (e.g. ankles not visible) and is skipped."""
-    sides = {d: st for d, st in (("LEFT BEND", left), ("RIGHT BEND", right)) if st is not None}
-
-    rules = []
-    comments = []
-    weakest_name, weakest_score = None, 1.0   # worst single side on any rule
-
+def score_rep(stats):
+    """stats: values of one rep. None = not measurable, rule is skipped."""
+    rules, comments = [], []
+    weakest_name, weakest = None, 1.0
     for name, key, weight, (zero_at, full_at), text in RULES:
-        per_side = {
-            direction: ramp(stats[key], zero_at, full_at)
-            for direction, stats in sides.items()
-            if stats.get(key) is not None
-        }
-        if not per_side:
-            continue            # not measurable: weights re-normalise below
+        if stats.get(key) is None:
+            continue
+        value = ramp(stats[key], zero_at, full_at)
+        rules.append((name, value, weight))
+        if value < weakest:
+            weakest_name, weakest = name, value
+        if value < 0.55:
+            comments.append((value, text))
 
-        rules.append({
-            "name": name,
-            "score": float(np.mean(list(per_side.values()))),
-            "weight": weight,
-        })
+    weighted = sum(v * w for _, v, w in rules) / sum(w for _, _, w in rules)
+    score = 100.0 * weighted * (WEAKEST_RULE_FLOOR + (1 - WEAKEST_RULE_FLOOR) * weakest)
+    if stats["depth"] < DEPTH_RAMP[1] * 0.6:
+        score = min(score, LOW_DEPTH_SCORE_CAP)
 
-        worst = min(per_side, key=per_side.get)
-        if per_side[worst] < weakest_score:
-            weakest_name, weakest_score = f"{SIDE_LABEL[worst]} {name}", per_side[worst]
-        if per_side[worst] < 0.55:
-            comments.append(f"{SIDE_LABEL[worst].title()} side: {text}")
-
-    depth_diff = None
-    if len(sides) == 2:         # symmetry needs both sides
-        depth_diff = abs(left["depth"] - right["depth"]) / max(
-            left["depth"], right["depth"], 1e-6
-        )
-        symmetry_score = ramp(depth_diff, SYMMETRY_MAX_DIFF, SYMMETRY_FULL_DIFF)
-        rules.append({
-            "name": "side_to_side_range",
-            "score": symmetry_score,
-            "weight": SYMMETRY_WEIGHT,
-        })
-        if symmetry_score < weakest_score:
-            weakest_name, weakest_score = "side_to_side_range", symmetry_score
-        if symmetry_score < 0.55:
-            comments.append(SYMMETRY_COMMENT)
-
-    total_weight = sum(r["weight"] for r in rules)
-    weighted = sum(r["score"] * r["weight"] for r in rules) / total_weight
-
-    # One clear mistake must hurt: scale by the weakest rule (either side).
-    penalty = WEAKEST_RULE_FLOOR + (1.0 - WEAKEST_RULE_FLOOR) * weakest_score
-    form_score = 100.0 * weighted * penalty
-
-    depth_capped = min(st["depth"] for st in sides.values()) < MIN_BEND_DEG
-    if depth_capped:
-        form_score = min(form_score, LOW_DEPTH_SCORE_CAP)
-
-    measured = {r["name"] for r in rules}
-    features = {"kind": "pair" if len(sides) == 2 else "single",
-                "side_depth_difference": None if depth_diff is None else round(depth_diff, 3),
-                "weakest_rule": weakest_name,
-                "depth_capped": bool(depth_capped),
-                "hip_shift_measured": "hip_shift" in measured}
-    for direction, stats in sides.items():
-        label = SIDE_LABEL[direction]
-        features[f"{label}_depth_deg"] = round(stats["depth"], 1)
-        features[f"{label}_shoulder_tilt_deg"] = round(stats["shoulder_tilt"], 1)
-        features[f"{label}_hip_tilt_deg"] = round(stats["hip_tilt"], 1)
-        features[f"{label}_hip_tilt_ratio"] = round(stats["hip_tilt_ratio"], 2)
-        features[f"{label}_hip_shift"] = (
-            None if stats["hip_shift"] is None else round(stats["hip_shift"], 3)
-        )
-        features[f"{label}_twist_deg"] = round(stats["twist"], 1)
-        features[f"{label}_forward_lean_deg"] = round(stats["forward_lean"], 1)
-        features[f"{label}_duration_s"] = round(stats["duration"], 2)
-
+    features = {k: (None if v is None else round(v, 2)) for k, v in stats.items()}
+    features["weakest_rule"] = weakest_name
     return {
-        "kind": features["kind"],
-        "score": float(form_score),
-        "comments": comments,
-        "rule_scores": {r["name"]: round(100.0 * r["score"], 1) for r in rules},
+        "kind": "rep",
+        "score": float(score),
+        "comments": [t for _, t in sorted(comments)],     # worst mistake first
+        "rule_scores": {n: round(100.0 * v, 1) for n, v, _ in rules},
         "features": features,
     }
 
@@ -551,172 +591,139 @@ def score_rep(left, right):
 # BEND / REP TRACKER
 # ==========================================
 
-def determine_movement(active_bend, displacement):
-    if active_bend is None:
-        if displacement < -START_BEND_THRESHOLD:
-            return "LEFT BEND"
-        if displacement > START_BEND_THRESHOLD:
-            return "RIGHT BEND"
-        return "NEUTRAL"
-
-    if abs(displacement) <= RETURN_THRESHOLD:
-        return "NEUTRAL"
-
-    if active_bend == "LEFT BEND" and displacement > START_BEND_THRESHOLD:
-        return "RIGHT BEND"
-
-    if active_bend == "RIGHT BEND" and displacement < -START_BEND_THRESHOLD:
-        return "LEFT BEND"
-
-    return active_bend
-
-
 FAULT_KEYS = ("shoulder_tilt", "hip_tilt", "hip_shift", "forward_lean", "twist")
 
 
-def summarise_bend(stats):
-    """Turn the per-frame samples of one bend into robust per-bend values."""
-    out = {"depth": stats["depth"], "duration": stats["duration"]}
-    for key, values in stats["samples"].items():
-        if values:
-            out[key] = float(np.percentile(values, FAULT_PERCENTILE))
-        else:
-            out[key] = None if key == "hip_shift" else 0.0
-    # Pelvis roll relative to how far the torso bent (see HIP_TILT_RATIO_RAMP).
-    out["hip_tilt_ratio"] = out["hip_tilt"] / max(out["depth"], MIN_BEND_DEG)
-    return out
+class OneSideTracker:
+    """upright -> bend to the working side -> back upright = one rep.
+    A rep also ends if the person starts bending again before getting upright
+    (it is then scored as an incomplete return)."""
 
-
-class BendTracker:
-    """Finds bends and turns them into reps.
-    left + right bend -> one 'pair' rep. A bend whose partner never arrives
-    (same side again, or PAIR_TIMEOUT seconds) is scored on its own."""
-
-    def __init__(self):
-        self.active = None
-        self.start_s = 0.0
-        self.stats = None
-        self.pending = {}                       # direction -> (summary, end time)
-        self.counts = {"LEFT BEND": 0, "RIGHT BEND": 0}
+    def __init__(self, side="auto"):
+        self.side = None if side == "auto" else side.upper()
+        self.active = False
+        self.wrong_since = None
+        self.wrong_counted = False
+        self.wrong_bends = 0
         self.ignored = 0
-        self.last = None                        # previous accepted bend, for overshoot checks
-        self.summaries = []                     # every accepted bend, for calibration stats
+        self.summaries = []
 
     @property
     def phase(self):
-        return self.active.lower() if self.active else "neutral"
+        if not self.active:
+            return "upright"
+        return "returning" if self.returning else "bending " + self.side.lower()
 
-    @staticmethod
-    def _new_stats():
-        return {"depth": 0.0, "depth_samples": [],
-                "samples": {key: [] for key in FAULT_KEYS}}
+    @property
+    def wrong_side_now(self):
+        return self.wrong_since is not None
 
-    def _accumulate(self, displacement, metrics):
-        sign = -1 if self.active == "LEFT BEND" else 1
-        s = self.stats
-        # depth = deepest point of the bend, in the direction of the bend
-        s["depth_samples"].append(displacement * sign)
-        s["depth"] = max(s["depth"], displacement * sign)
-        samples = s["samples"]
-        samples["shoulder_tilt"].append(abs(metrics["shoulder_tilt_relative"]))
-        samples["hip_tilt"].append(abs(metrics["hip_tilt"]))
-        samples["forward_lean"].append(abs(metrics["forward_lean"]))
-        samples["twist"].append(abs(metrics["twist"]))
-        if metrics["hip_shift"] is not None:
-            samples["hip_shift"].append(abs(metrics["hip_shift"]))
+    def _signal(self, lean):
+        return -lean if self.side == "LEFT" else lean     # + = working side
 
-    def _start(self, direction, now_s, displacement, metrics):
-        self.active = direction
-        self.start_s = now_s
-        self.stats = self._new_stats()
-        self._accumulate(displacement, metrics)
+    def _start(self, now_s, d):
+        self.active, self.returning = True, False
+        self.start_s, self.peak, self.trough = now_s, d, d
+        self.depths = []
+        self.samples = {key: [] for key in FAULT_KEYS + ("torso_drop", "knee_drop", "sway",
+                                                     "feet", "arm_in", "elbow")}
 
-    @staticmethod
-    def _single(direction, summary):
-        left = summary if direction == "LEFT BEND" else None
-        right = summary if direction == "RIGHT BEND" else None
-        return score_rep(left, right)
+    def _accumulate(self, d, metrics):
+        self.depths.append(d)
+        values = {"shoulder_tilt": metrics["shoulder_tilt_relative"],
+                  "hip_tilt": metrics["hip_tilt"], "hip_shift": metrics["hip_shift"],
+                  "forward_lean": metrics["forward_lean"], "twist": metrics["twist"]}
+        tag = "l" if self.side == "LEFT" else "r"         # the weight arm
+        for key in ("torso_drop", "knee_drop", "sway", "feet"):
+            values[key] = metrics.get(key)
+        values["arm_in"] = metrics.get("arm_in_" + tag)
+        values["elbow"] = metrics.get("elbow_" + tag)
+        for key, value in values.items():
+            if value is not None:
+                self.samples[key].append(abs(value))
 
-    def _finish(self, now_s):
-        """Close the active bend. Returns a list of finished reps (usually 0 or 1)."""
-        direction, stats = self.active, self.stats
-        stats["duration"] = now_s - self.start_s
-        if len(stats["depth_samples"]) >= 5:
-            stats["depth"] = float(np.percentile(stats["depth_samples"], DEPTH_PERCENTILE))
-        self.active, self.stats = None, None
-
-        # Wobbles: too short to be a real bend, or both shallow and short.
-        too_short = stats["duration"] < MIN_BEND_DURATION
-        shallow_and_short = (stats["depth"] < NOISE_MAX_DEPTH
-                             and stats["duration"] < NOISE_MAX_DURATION)
-        last = self.last
-        overshoot = (
-            last is not None
-            and last["dir"] != direction
-            and self.start_s - last["end"] < OVERSHOOT_MAX_GAP
-            and stats["depth"] < OVERSHOOT_MAX_DEPTH
-            and stats["depth"] < OVERSHOOT_RATIO * last["depth"]
-        )
-        if too_short or shallow_and_short or overshoot:
+    def _finish(self, now_s, residual):
+        self.active = False
+        duration = now_s - self.start_s
+        depth = self.peak
+        if len(self.depths) >= 5:
+            depth = float(np.percentile(self.depths, DEPTH_PERCENTILE))
+        if depth < MIN_BEND_DEG or duration < MIN_BEND_DURATION:
             self.ignored += 1
-            why = "overshoot" if overshoot and not (too_short or shallow_and_short) else "short"
-            print(f"  (ignored {why} movement: {direction.lower()}, "
-                  f"{stats['depth']:.0f} deg, {stats['duration']:.2f}s)")
             return []
 
-        summary = summarise_bend(stats)
-        self.counts[direction] += 1
-        self.summaries.append(summary)
-        self.last = {"dir": direction, "depth": summary["depth"], "end": now_s}
-        print(f"  Bend: {direction.lower()} | {summary['depth']:.1f} deg | "
-              f"{summary['duration']:.2f}s")
-
-        reps = []
-        opposite = "RIGHT BEND" if direction == "LEFT BEND" else "LEFT BEND"
-        if opposite in self.pending:
-            partner, _ = self.pending.pop(opposite)
-            left = summary if direction == "LEFT BEND" else partner
-            right = partner if direction == "LEFT BEND" else summary
-            reps.append(score_rep(left, right))
-        else:
-            if direction in self.pending:       # same side again: no partner came
-                older, _ = self.pending.pop(direction)
-                reps.append(self._single(direction, older))
-            self.pending[direction] = (summary, now_s)
-        return reps
-
-    def _flush(self, now_s, force=False):
-        reps = []
-        for direction in list(self.pending):
-            summary, ended = self.pending[direction]
-            if force or now_s - ended > PAIR_TIMEOUT:
-                del self.pending[direction]
-                reps.append(self._single(direction, summary))
-        return reps
-
-    def step(self, now_s, movement, displacement, metrics):
-        reps = []
-
-        if movement != "NEUTRAL":
-            if self.active is None:
-                self._start(movement, now_s, displacement, metrics)
-            elif movement != self.active:
-                reps += self._finish(now_s)
-                self._start(movement, now_s, displacement, metrics)
+        out = {"depth": depth, "duration": duration,
+               "return_ratio": clip01(max(residual, 0.0) / depth)}
+        for key, values in self.samples.items():
+            if values:
+                out[key] = float(np.percentile(values, FAULT_PERCENTILE))
             else:
-                self._accumulate(displacement, metrics)
+                out[key] = 0.0 if key in FAULT_KEYS and key != "hip_shift" else None
+        out["hip_tilt_ratio"] = out["hip_tilt"] / max(depth, MIN_BEND_DEG)
 
-        elif self.active is not None:
-            reps += self._finish(now_s)
+        # compare with your own earlier reps (needs at least two)
+        earlier = [b["depth"] for b in self.summaries]
+        out["depth_change"] = None
+        if len(earlier) >= 2:
+            usual = float(np.median(earlier))
+            out["depth_change"] = abs(depth - usual) / usual
 
-        reps += self._flush(now_s)
+        self.summaries.append(out)
+        return [score_rep(out)]
+
+    def step(self, now_s, lean, metrics):
+        if self.side is None:                              # auto: wait for a clear bend
+            if abs(lean) < AUTO_LOCK_DEG:
+                return []
+            self.side = "LEFT" if lean < 0 else "RIGHT"
+            print(f"Working side detected: {self.side.lower()}")
+        d = self._signal(lean)
+        failed = []
+
+        # wrong side: warn and count once per excursion, never a rep
+        if d < -WRONG_SIDE_DEG:
+            if self.wrong_since is None:
+                self.wrong_since, self.wrong_counted = now_s, False
+            elif not self.wrong_counted and now_s - self.wrong_since >= 0.5:
+                self.wrong_bends += 1
+                self.wrong_counted = True
+                failed.append({
+                    "kind": "wrong", "score": WRONG_SIDE_SCORE,
+                    "comments": ["Bent to the wrong side."],
+                    "rule_scores": {"working_side": 0.0}, "features": {"kind": "wrong"}})
+        elif d > -WRONG_SIDE_DEG / 2:
+            self.wrong_since = None
+
+        reps = failed
+        if not self.active:
+            if d > START_BEND_THRESHOLD:
+                self._start(now_s, d)
+                self._accumulate(d, metrics)
+            return reps
+
+        self._accumulate(d, metrics)
+        if not self.returning:
+            self.peak = max(self.peak, d)
+            if d <= RETURN_THRESHOLD:
+                reps = self._finish(now_s, d)
+            elif self.peak >= MIN_BEND_DEG and d < self.peak - REVERSAL_DEG:
+                self.returning, self.trough = True, d
+        else:
+            self.trough = min(self.trough, d)
+            if d <= RETURN_THRESHOLD:
+                reps = self._finish(now_s, d)
+            elif d > self.trough + REVERSAL_DEG:           # went down again too early
+                reps = self._finish(now_s, self.trough)
+                self._start(now_s, d)
+                self._accumulate(d, metrics)
         return reps
 
     def flush_all(self, now_s):
-        """End of video: close the bend in progress and score every waiting bend."""
-        reps = self._finish(now_s) if self.active is not None else []
-        reps += self._flush(now_s, force=True)
-        return reps
+        """End of video: score a rep that already reached depth and is coming back."""
+        if self.active and self.returning:
+            return self._finish(now_s, self.trough)
+        self.active = False
+        return []
 
 
 class ForwardLeanDetector:
@@ -763,7 +770,7 @@ def forward_attempt(peak, duration):
     }
 
 
-KIND_TAG = {"pair": "", "single": " (one side only)", "forward": " (leaning forward)"}
+KIND_TAG = {"rep": "", "wrong": " (wrong side)", "forward": " (leaning forward)"}
 
 
 def register_reps(new_reps, rep_results):
@@ -786,7 +793,7 @@ def register_reps(new_reps, rep_results):
     return latest
 
 
-def diagnose_no_reps(diag, counts):
+def diagnose_no_reps(diag, wrong_bends):
     """Plain-English reason when a video produced no rep at all."""
     if diag["pose"] == 0:
         return "No person was detected. Keep your full body in view."
@@ -801,8 +808,8 @@ def diagnose_no_reps(diag, counts):
         return text
     if fwd > 1.5 * side and fwd > FWD_EVENT_START:
         return f"Leaning forward ({fwd:.0f} deg) instead of bending sideways ({side:.0f} deg)."
-    return (f"No bend lasted long enough to score (left bends: {counts['LEFT BEND']}, "
-            f"right bends: {counts['RIGHT BEND']}).")
+    return ("No complete rep found. Bend to your working side and return upright "
+            f"(bends to the other side seen: {wrong_bends}).")
 
 
 # ==========================================
@@ -939,7 +946,7 @@ def make_summary_page(page_number, rep_results, video_average, below_threshold, 
 # ==========================================
 
 def main():
-    source_kind, camera_index, video_path = get_setup()
+    source_kind, camera_index, video_path, side = get_setup()
     ensure_model()
     print("MediaPipe:", mp.__version__)
     print("Pose model:", MODEL_PATH)
@@ -978,7 +985,7 @@ def main():
         ) from exc
 
     # State
-    tracker = BendTracker()
+    tracker = OneSideTracker(side)
     rep_results = []
 
     reference = NeutralReference()
@@ -995,7 +1002,7 @@ def main():
     proc_fps = None             # measured processing speed
     t0 = time.time()
 
-    latest_status = "Stand upright and bend side to side."
+    latest_status = "Stand upright, then bend to one side."
     latest_comments = []
     latest_score = None
     instant_comment = ""
@@ -1049,6 +1056,8 @@ def main():
                     draw_pose(frame, landmarks, mirror=display_mirror)
 
                     row = frame_features(world, landmarks, body_axis, now_s)
+                    if row is not None:
+                        row.update(picture_features(landmarks, frame.shape[1], frame.shape[0]))
                     valid = row is not None and row["confidence"] >= VISIBILITY_THRESHOLD
                     dt = None if prev_valid_s is None else now_s - prev_valid_s
                     if valid:
@@ -1075,23 +1084,20 @@ def main():
                         # upright frames keep the rolling reference fresh
                         gate = START_BEND_THRESHOLD if reference.ready else NEUTRAL_GATE
                         fwd_ok = (not reference.ready) or abs(metrics["forward_lean"]) < REF_UPDATE_MAX_FWD
-                        if tracker.active is None and abs(smoothed_lean) < gate and fwd_ok:
+                        if not tracker.active and abs(smoothed_lean) < gate and fwd_ok:
                             reference.update(row)
                         if reference.ready:
                             diag["max_side"] = max(diag["max_side"], abs(smoothed_lean))
                             diag["max_fwd"] = max(diag["max_fwd"], abs(metrics["forward_lean"]))
 
-                        # Until a few upright frames are seen the posture reference is
-                        # empty, so a bend would be scored wrongly.
+                        # no scoring until the upright reference exists
+                        new_reps = []
                         if reference.ready:
-                            movement = determine_movement(tracker.active, smoothed_lean)
-                        else:
-                            movement = "NEUTRAL"
-                        new_reps = tracker.step(now_s, movement, smoothed_lean, metrics)
+                            new_reps = tracker.step(now_s, smoothed_lean, metrics)
 
                         forward_rep = forward_detector.step(
                             now_s, metrics["forward_lean"], smoothed_lean,
-                            tracker.active is not None
+                            tracker.active
                         )
                         if forward_rep is not None:
                             new_reps.append(forward_rep)
@@ -1104,7 +1110,15 @@ def main():
                         live_cue = None
                         if forward_detector.active:
                             live_cue = "Bend sideways; do not lean forward."
-                        elif tracker.active is not None:
+                        elif tracker.wrong_side_now:
+                            live_cue = "Wrong side; stay between upright and your working side."
+                        elif tracker.active and (metrics["torso_drop"] or 0) > live_limit(TORSO_DROP_RAMP):
+                            live_cue = "Do not bend forward."
+                        elif tracker.active and (metrics["knee_drop"] or 0) > live_limit(KNEE_DROP_RAMP):
+                            live_cue = "Keep your legs straight."
+                        elif tracker.active and (metrics["sway"] or 0) > live_limit(SWAY_RAMP):
+                            live_cue = "Do not push your hips out."
+                        elif tracker.active:
                             hip_shift = metrics["hip_shift"]
                             if hip_shift is not None and abs(hip_shift) > live_limit(HIP_SHIFT_RAMP):
                                 live_cue = "Keep your hips still; bend from your waist."
@@ -1184,7 +1198,6 @@ def main():
     finally:
         capture.release()
 
-    # Score the bend in progress and any bend still waiting for a partner.
     latest = register_reps(tracker.flush_all(last_timestamp_ms / 1000.0), rep_results)
 
     # ==========================================
@@ -1193,13 +1206,14 @@ def main():
 
     print(f"\nDiagnostics: frames={diag['frames']} pose={diag['pose']} valid={diag['valid']} | "
           f"max side lean={diag['max_side']:.1f} deg | max forward lean={diag['max_fwd']:.1f} deg | "
-          f"bends: left {tracker.counts['LEFT BEND']}, right {tracker.counts['RIGHT BEND']}, "
-          f"short movements ignored {tracker.ignored} | left/right label swaps fixed {body_axis.swaps}")
+          f"working side: {(tracker.side or 'not detected').lower()} | "
+          f"wrong-side bends {tracker.wrong_bends} | short movements ignored {tracker.ignored} | "
+          f"left/right label swaps fixed {body_axis.swaps}")
 
     # Ranges seen in this video's accepted bends: use them on GOOD videos to tune the ramps.
     if tracker.summaries:
         print("Calibration ranges (accepted bends):")
-        for key in ("depth", "shoulder_tilt", "hip_tilt", "hip_tilt_ratio", "hip_shift", "twist", "forward_lean"):
+        for key in ("torso_drop", "knee_drop", "sway", "feet", "arm_in", "elbow", "depth", "duration", "return_ratio", "shoulder_tilt", "hip_tilt_ratio", "hip_shift", "twist", "forward_lean"):
             values = [b[key] for b in tracker.summaries if b.get(key) is not None]
             if values:
                 print(f"  {key:15s} min {min(values):7.2f} | median {float(np.median(values)):7.2f} | max {max(values):7.2f}")
@@ -1216,7 +1230,7 @@ def main():
     else:
         video_average = None
         below_threshold = 0
-        reason = diagnose_no_reps(diag, tracker.counts)
+        reason = diagnose_no_reps(diag, tracker.wrong_bends)
         print("\nVIDEO RESULT: NO VALID REPS")
         print(reason)
 
