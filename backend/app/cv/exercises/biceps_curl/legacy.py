@@ -73,7 +73,7 @@ MIN_REP_ROM = 45.0
 # Angles are the elbow angle: ~180 = arm straight, smaller = more curled.
 START_MIN_ANGLE = 130.0        # arm must start (bottom) at least this straight
 END_MIN_ANGLE = 125.0          # and come back down at least this straight
-TOP_MAX_ANGLE = 90.0           # must curl up to this angle or less (quarter/half curls are NOT counted)
+TOP_MAX_ANGLE = 95.0           # must curl up to this angle or less (quarter/half curls are NOT counted)
 MAX_UPPER_ARM_ANGLE = 45.0     # hip-shoulder-elbow angle: bigger = elbow drifted away from the body
 MAX_TRUNK_SWAY = 22.0          # degrees of body swing allowed during the rep (side/diagonal views)
 
