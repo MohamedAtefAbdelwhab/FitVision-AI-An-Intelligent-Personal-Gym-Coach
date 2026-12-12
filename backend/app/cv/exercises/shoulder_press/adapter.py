@@ -26,7 +26,7 @@ class ShoulderPressAdapter(BaseAdapter):
         coach = FormCoach(view=options["view"], arm=options["arm"], show_window=runner.live)
         if runner.live:
             with runner.headless({}):
-                report = coach.run("0")
+                report = coach.run("0", live=True)
         else:
             report = coach.run(str(video_path))
         for rep in report["reps"]:

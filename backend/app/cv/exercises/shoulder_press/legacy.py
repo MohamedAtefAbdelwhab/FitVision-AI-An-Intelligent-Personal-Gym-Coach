@@ -6,6 +6,7 @@ import zipfile
 from collections import deque
 from dataclasses import dataclass, replace
 from pathlib import Path
+from time import monotonic
 from typing import Optional
 
 os.environ.setdefault("GLOG_minloglevel", "2")
@@ -322,6 +323,11 @@ class PoseTracker:
                 changes[name] = float(np.median(bucket))
         return replace(features, **changes)
 
+    def reset_smoothing(self):
+        """Clear measurements from the previous arm before tracking a newly selected arm."""
+        for bucket in self.history.values():
+            bucket.clear()
+
 """The run loop, the checks and the drawing for the shoulder press coach."""
 
 import json
@@ -344,7 +350,7 @@ AUTO_ARM_FRAMES = 30
 
 # A rep needs this much elbow travel before it counts.
 MIN_REP_RANGE_DEG = 35.0
-MIN_REP_SECONDS = 0.6
+MIN_REP_SECONDS = 0.40
 RETURN_TOLERANCE_DEG = 12.0
 RESTART_DROP_DEG = 12.0
 MAX_PREP_SECONDS = 1.5
@@ -512,9 +518,9 @@ class RepSegmenter:
         self.low_index = None
 
     def step(self, features) -> Optional[list]:
-        angle = features.elbow_angle
-        if angle is None or not np.isfinite(angle):
+        if not is_usable_rep_frame(features):
             return None
+        angle = features.elbow_angle
 
         self.samples.append(features)
 
@@ -580,6 +586,25 @@ def unfinished_rep(segmenter):
     if travel >= MIN_REP_RANGE_DEG and duration >= MIN_REP_SECONDS:
         return list(segmenter.samples)
     return None
+
+
+def is_usable_rep_frame(features) -> bool:
+    """Only finite, sufficiently visible elbow measurements may affect rep state."""
+    return (
+        features is not None
+        and features.elbow_angle is not None
+        and np.isfinite(features.elbow_angle)
+        and features.confidence >= MIN_CONFIDENCE
+    )
+
+
+def frame_timestamp_ms(frame_index, fps, *, live, started_at, now, last_timestamp_ms=-1):
+    """Use monotonic wall time for live capture and media time for video files."""
+    if live:
+        timestamp = int(round(max(0.0, now - started_at) * 1000.0))
+    else:
+        timestamp = int(frame_index * 1000.0 / fps)
+    return max(timestamp, last_timestamp_ms + 1)
 
 
 # What we measure from a rep, and the checks we run on it.
@@ -854,7 +879,7 @@ def summarise(metrics):
     }
 
 
-def check_rep(samples, view, earlier_bottoms=()):
+def check_rep(samples, view, earlier_bottoms=(), *, skip_tempo=False):
     """Run every check this view can measure and blend them into one score."""
     metrics = build_metrics(samples, earlier_bottoms)
     if metrics is None:
@@ -862,6 +887,8 @@ def check_rep(samples, view, earlier_bottoms=()):
 
     applied = []
     for check in CHECKS:
+        if skip_tempo and check["name"] == "tempo":
+            continue
         if view not in check["views"]:
             continue
         score, sentence = check["run"](metrics)
@@ -1034,10 +1061,10 @@ class FormCoach:
         self.report_path = report_path
         self.max_frames = max_frames
 
-    def run(self, source: str = "webcam", camera_index: int = 0) -> dict:
-        target = camera_index if source == "webcam" else source
+    def run(self, source: str = "webcam", camera_index: int = 0, *, live: bool = False) -> dict:
+        target = camera_index if live else source
         capture = cv2.VideoCapture(target)
-        if source == "webcam":
+        if live:
             capture.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
             capture.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
         if not capture.isOpened():
@@ -1049,7 +1076,7 @@ class FormCoach:
 
         try:
             with PoseTracker(self.model_path) as tracker:
-                report = self.process(capture, tracker, fps, source)
+                report = self.process(capture, tracker, fps, source, live=live)
         finally:
             capture.release()
             if self.show_window:
@@ -1060,7 +1087,7 @@ class FormCoach:
             print(f"\nReport written to {self.report_path}")
         return report
 
-    def process(self, capture, tracker, fps: float, source: str) -> dict:
+    def process(self, capture, tracker, fps: float, source: str, *, live: bool = False) -> dict:
         segmenter = RepSegmenter()
         reps = []
         bottoms = []
@@ -1076,6 +1103,7 @@ class FormCoach:
         writer = None
         frame_index = 0
         last_timestamp = -1
+        started_at = monotonic()
 
         while True:
             ok, frame = capture.read()
@@ -1089,7 +1117,10 @@ class FormCoach:
                 scale = MAX_FRAME_WIDTH / float(width)
                 frame = cv2.resize(frame, (MAX_FRAME_WIDTH, int(height * scale)))
 
-            timestamp = max(int(frame_index * 1000.0 / fps), last_timestamp + 1)
+            timestamp = frame_timestamp_ms(
+                frame_index, fps, live=live, started_at=started_at, now=monotonic(),
+                last_timestamp_ms=last_timestamp,
+            )
             last_timestamp = timestamp
             landmarks, world = tracker.detect(frame, timestamp)
 
@@ -1106,12 +1137,13 @@ class FormCoach:
                     if pick != arm:
                         arm = pick
                         segmenter = RepSegmenter()
+                        tracker.reset_smoothing()
                     if len(arm_votes["left"]) >= AUTO_ARM_FRAMES:
                         arm_locked = True
 
                 features = tracker.read(landmarks, world, arm, frame_index,
                                         timestamp / 1000.0, frame.shape[1], frame.shape[0])
-                finished = segmenter.step(features)
+                finished = segmenter.step(features) if is_usable_rep_frame(features) else None
 
                 if finished is not None:
                     result = check_rep(finished, self.view, bottoms)
@@ -1157,7 +1189,7 @@ class FormCoach:
 
         last = unfinished_rep(segmenter)
         if last is not None:
-            result = check_rep(last, self.view, bottoms)
+            result = check_rep(last, self.view, bottoms, skip_tempo=True)
             if result is not None:
                 result["rep"] = len(reps) + 1
                 reps.append(result)
@@ -1298,7 +1330,7 @@ def main(argv=None):
     print(f"Setup: {args.source} | {args.view} view | {args.arm} arm")
     if not args.headless:
         print("Press q in the window to stop.")
-    coach.run(args.source, args.camera)
+    coach.run(args.source, args.camera, live=args.source == "webcam")
     return 0
 
 
