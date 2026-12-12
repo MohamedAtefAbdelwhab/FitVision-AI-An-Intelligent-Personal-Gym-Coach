@@ -26,7 +26,18 @@ def get_adapter(key: str):
     return entry[1]()
 
 
-def exercise_catalog() -> list[dict[str, str]]:
-    """Return only enabled public catalog metadata, never adapter classes."""
-    return [{"key": key, "name": name, "description": f"{name} form analysis."}
-            for key, (name, _adapter, enabled) in EXERCISES.items() if enabled]
+def exercise_catalog() -> list[dict[str, object]]:
+    """Return public metadata and adapter capabilities without exposing adapter classes."""
+    return [
+        {
+            "key": key,
+            "name": name,
+            "description": f"{name} form analysis.",
+            "analysis_available": enabled,
+            "option_choices": {
+                option: list(choices)
+                for option, choices in adapter.option_choices.items()
+            },
+        }
+        for key, (name, adapter, enabled) in EXERCISES.items()
+    ]

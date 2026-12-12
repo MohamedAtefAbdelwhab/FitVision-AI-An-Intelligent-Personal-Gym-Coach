@@ -4,9 +4,7 @@ from app.cv.registry import exercise_catalog
 
 router = APIRouter()
 
-EXERCISES = tuple(
-    {**item, "analysis_available": True} for item in exercise_catalog()
-)
+EXERCISES = tuple(exercise_catalog())
 EXERCISE_BY_KEY = {item["key"]: item for item in EXERCISES}
 
 

@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 
 from app.api.dependencies import get_current_user, require_csrf_token
 from app.api.v1.routes.exercises import EXERCISE_BY_KEY
+from app.cv.contracts import MistakeResult, RepResult
 from app.core.config import settings
 from app.models import User
 
@@ -27,20 +28,6 @@ VIDEO_TYPES: dict[str, frozenset[str]] = {
     ".mpeg": frozenset({"video/mpeg", "application/octet-stream"}),
     ".mpg": frozenset({"video/mpeg", "application/octet-stream"}),
 }
-
-
-class RepResult(BaseModel):
-    rep: int
-    score: float | None = None
-    comments: list[str] = Field(default_factory=list)
-    rule_scores: dict[str, float | None] = Field(default_factory=dict)
-    details: dict[str, Any] = Field(default_factory=dict)
-
-
-class MistakeResult(BaseModel):
-    code: str
-    message: str
-    occurrences: int = Field(ge=0)
 
 
 class AnalysisResponse(BaseModel):

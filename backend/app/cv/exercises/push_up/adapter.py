@@ -1,4 +1,4 @@
-"""Purpose: run the original Push-up coach headless; scoring stays in legcy.py."""
+"""Purpose: run the original Push-up coach headless; scoring stays in legacy.py."""
 import os
 import runpy
 from pathlib import Path
@@ -20,6 +20,5 @@ class PushUpAdapter(BaseAdapter):
         stub_notebook_libraries()
         with headless({"Input source": "video", "Video file path": str(video_path),
                        "Arm to score": options["arm"]}):
-            # the file name really is "legcy.py"
-            script = runpy.run_path(str(folder / "legcy.py"), run_name="__main__")
+            script = runpy.run_path(str(folder / "legacy.py"), run_name="__main__")
         return {"reps": script["rep_results"], "details": {}}

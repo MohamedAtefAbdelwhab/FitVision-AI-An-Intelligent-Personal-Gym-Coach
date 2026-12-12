@@ -5,6 +5,7 @@ export type ExerciseRecord = {
   name: string;
   description: string;
   analysis_available?: boolean;
+  option_choices?: Record<string, string[]>;
 };
 
 export type AuthUser = {
@@ -178,13 +179,14 @@ export const api = {
   listAnalyses: (limit = 100) => request<{ items: AnalysisRecord[]; limit: number; offset: number }>(`/analyses?limit=${limit}`),
   getAnalysis: (analysisId: string) => request<AnalysisRecord>(`/analyses/${encodeURIComponent(analysisId)}`),
   getDashboard: (timezone: string) => request<DashboardRecord>(`/dashboard?tz=${encodeURIComponent(timezone)}`),
-  createAnalysis: (file: File, exerciseKey: string) => {
+  createAnalysis: (file: File, exerciseKey: string, options: Record<string, string> = {}) => {
     const body = new FormData();
     body.set('video', file);
     body.set('exercise_key', exerciseKey);
+    if (Object.keys(options).length) body.set('options', JSON.stringify(options));
     return request<AnalysisRecord>('/analyses', { method: 'POST', body });
   },
   createReport: (analysisId: string) => request<WorkoutReportResponse>(`/reports/${encodeURIComponent(analysisId)}`, { method: 'POST' }),
-  createReportAudio: (analysisId: string) => request<Blob>(`/reports/${encodeURIComponent(analysisId)}/audio`, { method: 'POST', headers: { Accept: 'audio/wav' } }),
+  createReportAudio: (analysisId: string, spokenText: string) => request<Blob>(`/reports/${encodeURIComponent(analysisId)}/audio`, { method: 'POST', headers: { Accept: 'audio/wav' }, body: JSON.stringify({ spoken_text: spokenText }) }),
   askAssistant: (question: string) => request<{ answer: string; based_on: string[] }>('/assistant', { method: 'POST', body: JSON.stringify({ question }) }),
 };

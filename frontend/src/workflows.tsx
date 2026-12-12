@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type Dispatch, type FormEvent, type ReactNode, type SetStateAction } from 'react';
 import { coachReply, exercises, questions, type Exercise, type Session } from './data';
-import { api, liveSocketUrl, type AnalysisRecord, type WorkoutReportResponse } from './api/client.ts';
+import { api, liveSocketUrl, type AnalysisRecord, type ExerciseRecord, type WorkoutReportResponse } from './api/client.ts';
 import { Tutorial } from './pages';
 import { Badge, Button, ExerciseArt, field, Icon, Orb, PageTitle, panel } from './ui';
 
@@ -8,7 +8,7 @@ const analysisSteps = ['Choose exercise', 'Recording guide', 'Add video', 'Analy
 const processingSteps = ['Video processing', 'Pose detection', 'Movement analysis', 'Repetition evaluation', 'Report generation'];
 type LiveResult = Omit<AnalysisRecord, 'status' | 'created_at'> & { status?: 'completed'; created_at?: string };
 
-function LiveCamera({ exercise, complete }: { exercise: Exercise; complete: (exercise: Exercise, result: AnalysisRecord) => void }) {
+function LiveCamera({ exercise, options, complete }: { exercise: Exercise; options: Record<string, string>; complete: (exercise: Exercise, result: AnalysisRecord) => void }) {
   const [media, setMedia] = useState<MediaStream | null>(null);
   const [active, setActive] = useState(false);
   const [finishing, setFinishing] = useState(false);
@@ -41,7 +41,7 @@ function LiveCamera({ exercise, complete }: { exercise: Exercise; complete: (exe
     try {
       const cameraStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }, audio: false });
       stream.current = cameraStream; setMedia(cameraStream);
-      const ws = new WebSocket(liveSocketUrl(exercise.key));
+      const ws = new WebSocket(liveSocketUrl(exercise.key, options));
       socket.current = ws; ws.binaryType = 'blob';
       ws.onopen = () => {
         setActive(true); setStatus('Live form feedback is running. Finish the set when you are done.');
@@ -115,6 +115,8 @@ export function Analysis({ initial, complete, liveComplete }: { initial: Exercis
   const [analysisElapsed, setAnalysisElapsed] = useState(0);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [analysisId, setAnalysisId] = useState('');
+  const [exerciseChoices, setExerciseChoices] = useState<Record<string, string[]>>({});
+  const [exerciseOptions, setExerciseOptions] = useState<Record<string, string>>({});
   const [recording, setRecording] = useState(false);
   const [cameraPending, setCameraPending] = useState(false);
   const camera = useRef<HTMLVideoElement>(null);
@@ -122,6 +124,17 @@ export function Analysis({ initial, complete, liveComplete }: { initial: Exercis
   const stream = useRef<MediaStream | null>(null);
   const recorder = useRef<MediaRecorder | null>(null);
   const cameraRequest = useRef(0);
+  useEffect(() => {
+    let active = true;
+    void api.listExercises().then(catalog => {
+      if (!active) return;
+      const item = catalog.items.find((entry: ExerciseRecord) => entry.key === exercise?.key);
+      const choices = item?.option_choices ?? {};
+      setExerciseChoices(choices);
+      setExerciseOptions(Object.fromEntries(Object.entries(choices).map(([key, values]) => [key, values[0] ?? ''])));
+    }).catch(() => { if (active) { setExerciseChoices({}); setExerciseOptions({}); } });
+    return () => { active = false; };
+  }, [exercise?.key]);
   useEffect(() => {
     if (!file) { setUrl(''); return; }
     const nextUrl = URL.createObjectURL(file);
@@ -154,7 +167,7 @@ export function Analysis({ initial, complete, liveComplete }: { initial: Exercis
     setAnalysisStatus('Uploading video…');
     changeStep(3);
     try {
-      let result = await api.createAnalysis(file, exercise.key);
+      let result = await api.createAnalysis(file, exercise.key, exerciseOptions);
       setAnalysisId(result.analysis_id);
       for (let attempt = 0; result.status !== 'completed' && result.status !== 'failed' && attempt < 300; attempt++) {
         setAnalysisStatus(result.status === 'queued'
@@ -223,9 +236,9 @@ export function Analysis({ initial, complete, liveComplete }: { initial: Exercis
     <section className={`${panel} p-4 sm:p-6`}>
       <h2 tabIndex={-1} ref={heading} className="font-display text-2xl font-semibold outline-none">{step === 0 ? 'Choose an exercise' : step === 1 ? `How to record ${exercise?.name}` : step === 2 ? 'Add your workout video' : demo && progress === 100 ? 'Sample report ready' : analysisStatus || (demo ? 'Previewing sample analysis' : 'Analysis status')}</h2>
       {step === 0 && <><p className="mt-1 text-muted">Select the movement you want to review.</p><div className="my-5 grid gap-2 sm:grid-cols-2 xl:grid-cols-3" role="group" aria-label="Supported exercises">{exercises.map(item => <Button key={item.name} className="justify-start" variant={item === exercise ? 'primary' : 'secondary'} icon="dumbbell" aria-pressed={item === exercise} onClick={() => setExercise(item)}>{item.name}</Button>)}</div><Button variant="primary" disabled={!exercise} onClick={() => changeStep(1)}>Continue <Icon name="right" size={17} /></Button></>}
-      {step === 1 && exercise && <><p className="mt-1 text-muted">{exercise.description}</p><div className="my-5 grid gap-4 lg:grid-cols-2"><div className="rounded-xl border border-stroke bg-base p-4"><h3 className="font-semibold">Camera positioning</h3><ul className="mt-2 list-disc space-y-2 pl-5 text-muted"><li>Use a stable camera in a well-lit area.</li><li>Film from the side or a three-quarter angle so your joints remain visible.</li><li>Keep your whole body in frame, including your hands and feet.</li><li>Record one exercise with a clear start and finish.</li></ul></div><Tutorial exercise={exercise} /></div><div className="flex flex-wrap gap-2"><Button icon="left" onClick={() => changeStep(0)}>Back</Button><Button variant="primary" onClick={() => changeStep(2)}>Continue to video <Icon name="right" size={17} /></Button></div></>}
+      {step === 1 && exercise && <><p className="mt-1 text-muted">{exercise.description}</p><div className="my-5 grid gap-4 lg:grid-cols-2"><div className="rounded-xl border border-stroke bg-base p-4"><h3 className="font-semibold">Camera positioning</h3><ul className="mt-2 list-disc space-y-2 pl-5 text-muted"><li>Use a stable camera in a well-lit area.</li><li>Film from the recommended angle and keep the joints being analyzed visible.</li><li>Keep your whole body in frame, including your hands and feet.</li><li>Record one exercise with a clear start and finish.</li></ul>{Object.entries(exerciseChoices).length > 0 && <div className="mt-4 grid gap-3 sm:grid-cols-2">{Object.entries(exerciseChoices).map(([key, values]) => <label key={key} className="grid gap-1 text-sm capitalize">{key.replaceAll('_', ' ')}<select className={field} value={exerciseOptions[key] ?? values[0] ?? ''} onChange={event => setExerciseOptions(current => ({ ...current, [key]: event.target.value }))}>{values.map(value => <option key={value} value={value}>{value.replaceAll('-', ' ')}</option>)}</select></label>)}</div>}</div><Tutorial exercise={exercise} /></div><div className="flex flex-wrap gap-2"><Button icon="left" onClick={() => changeStep(0)}>Back</Button><Button variant="primary" onClick={() => changeStep(2)}>Continue to video <Icon name="right" size={17} /></Button></div></>}
       {step === 2 && <><p className="mt-1 text-muted">Upload a clip for analysis after recording, or use live camera coaching to see the existing CV feedback while you exercise.</p>
-        {exercise && <LiveCamera exercise={exercise} complete={liveComplete} />}
+        {exercise && <LiveCamera exercise={exercise} options={exerciseOptions} complete={liveComplete} />}
         <div className="my-5 grid gap-4 lg:grid-cols-2"><div className={`grid content-center justify-items-center gap-3 rounded-xl border border-dashed p-5 text-center ${drag ? 'border-accent bg-raised' : 'border-[#725098] bg-[#1c132c]'}`} onDragOver={e => { e.preventDefault(); if (!recording && !cameraPending) setDrag(true); }} onDragLeave={() => setDrag(false)} onDrop={e => { e.preventDefault(); setDrag(false); if (!recording && !cameraPending) useFile(e.dataTransfer.files[0]); }}>
           <span className="grid size-12 place-items-center rounded-xl bg-raised text-accent"><Icon name="upload" /></span><p className="font-semibold">Drag and drop a video</p><p className="text-muted">MP4, MOV or WebM · up to 150 MB</p>
           <div className="flex flex-wrap justify-center gap-2"><label className={`relative inline-flex min-h-11 items-center justify-center rounded-lg border border-stroke bg-[#2a1a3e] px-4 font-semibold text-accent focus-within:outline-2 focus-within:outline-accent ${recording || cameraPending ? 'opacity-50' : 'cursor-pointer'}`}>Choose file<input type="file" accept="video/*,.mov,.webm,.mp4" aria-label="Choose workout video" disabled={recording || cameraPending} className="sr-only" onChange={e => { useFile(e.target.files?.[0]); e.target.value = ''; }} /></label><Button icon="video" disabled={cameraPending} onClick={() => { if (recording) recorder.current?.stop(); else void startCamera(); }}>{recording ? 'Stop recording' : cameraPending ? 'Opening camera…' : 'Record with camera'}</Button></div>

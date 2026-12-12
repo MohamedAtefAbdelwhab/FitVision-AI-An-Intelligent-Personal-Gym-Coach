@@ -1,1 +1,1 @@
-"""Purpose: reserved package for the pending Tricep CV implementation."""
+"""Purpose: package the existing Tricep CV implementation and its API adapter."""

@@ -289,7 +289,7 @@ export default function App() {
         const [catalog, analyses, dashboardData] = await Promise.all([
           api.listExercises(),
           api.listAnalyses(100),
-          api.getDashboard('Africa/Cairo'),
+          api.getDashboard(Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'),
         ]);
         const supported = new Set(catalog.items.filter(item => item.analysis_available !== false).map(item => item.key));
         const loaded = analyses.items
