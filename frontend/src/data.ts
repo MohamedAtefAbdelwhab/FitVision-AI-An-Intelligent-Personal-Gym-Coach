@@ -28,6 +28,10 @@ export function daysAgo(offset: number) {
   return date;
 }
 export const mean = (values: number[]) => values.length ? Math.round(values.reduce((a, b) => a + b, 0) / values.length) : 0;
+export function formatScore(value: number | null | undefined): string {
+  if (value == null || !Number.isFinite(value)) return '—';
+  return Number(value.toFixed(1)).toString();
+}
 export function createSample(exercise: Exercise, date: Date, index: number, reps = 12, score = 87): Session {
   const variation = [4, -2, 2, -6, 6, 0, -4, 2, -2, 3, -3, 0];
   const scores = Array.from({ length: reps }, (_, i) => Math.max(0, Math.min(100, score + variation[i % variation.length])));

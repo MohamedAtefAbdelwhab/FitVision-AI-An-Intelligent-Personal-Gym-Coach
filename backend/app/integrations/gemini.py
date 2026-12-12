@@ -9,6 +9,7 @@ from pydantic import BaseModel
 from app.core.config import settings
 
 T = TypeVar("T", bound=BaseModel)
+REQUEST_TIMEOUT_MS = 20_000
 
 
 class GeminiClient:
@@ -18,7 +19,10 @@ class GeminiClient:
         key = api_key or settings.gemini_api_key
         if not key:
             raise RuntimeError("GEMINI_API_KEY is not configured")
-        self._client = genai.Client(api_key=key)
+        self._client = genai.Client(
+            api_key=key,
+            http_options=types.HttpOptions(timeout=REQUEST_TIMEOUT_MS),
+        )
         self._model = model or settings.gemini_text_model
 
     def generate_structured(self, prompt: str, response_schema: type[T]) -> T:

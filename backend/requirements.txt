@@ -7,6 +7,8 @@ psycopg[binary]
 alembic
 python-multipart
 argon2-cffi
+email-validator
+google-auth
 google-genai>=2.25.0
 opencv-python-headless
 mediapipe

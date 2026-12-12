@@ -11,8 +11,10 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile
 from pydantic import BaseModel, Field
 
+from app.api.dependencies import get_current_user, require_csrf_token
 from app.api.v1.routes.exercises import EXERCISE_BY_KEY
 from app.core.config import settings
+from app.models import User
 
 router = APIRouter()
 CHUNK_SIZE = 1024 * 1024
@@ -25,12 +27,6 @@ VIDEO_TYPES: dict[str, frozenset[str]] = {
     ".mpeg": frozenset({"video/mpeg", "application/octet-stream"}),
     ".mpg": frozenset({"video/mpeg", "application/octet-stream"}),
 }
-
-
-class CurrentUser(BaseModel):
-    """Minimal authenticated-user shape; the auth owner supplies the provider."""
-
-    id: str
 
 
 class RepResult(BaseModel):
@@ -93,14 +89,9 @@ class AnalysisService(Protocol):
     async def delete_for_user(self, *, user_id: str, analysis_id: str) -> bool: ...
 
 
-async def get_current_user() -> CurrentUser:
-    """Fail closed until Ramez connects the authenticated-user dependency."""
-    raise HTTPException(status_code=503, detail="Authentication provider is not configured.")
-
-
 @lru_cache(maxsize=1)
 def get_analysis_service() -> AnalysisService:
-    """Provide the local analysis service; Ramez's PostgreSQL store can replace SQLite later."""
+    """Provide the shared PostgreSQL-backed analysis service."""
     # Import lazily because the implementation uses AnalysisResponse from this route module.
     from app.services.analysis_service import AnalysisService as AnalysisServiceImplementation
 
@@ -146,12 +137,15 @@ async def _copy_upload(video: UploadFile) -> Path:
         raise
 
 
-@router.post("", response_model=AnalysisResponse, status_code=202)
+@router.post(
+    "", response_model=AnalysisResponse, status_code=202,
+    dependencies=[Depends(require_csrf_token)],
+)
 async def create_analysis(
     video: UploadFile = File(...),
     exercise_key: str = Form(...),
     options: str | None = Form(default=None),
-    user: CurrentUser = Depends(get_current_user),
+    user: User = Depends(get_current_user),
     service: AnalysisService | None = Depends(get_analysis_service),
 ) -> AnalysisResponse:
     """Validate one upload and transfer it only after persistent queue acceptance."""
@@ -169,7 +163,7 @@ async def create_analysis(
         parsed_options = _parse_options(options)
         video_path = await _copy_upload(video)
         result = await service.create_analysis(
-            user_id=user.id,
+            user_id=str(user.id),
             exercise_key=exercise_key,
             video_path=video_path,
             options=parsed_options,
@@ -192,13 +186,13 @@ async def list_analyses(
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
     exercise_key: str | None = None,
-    user: CurrentUser = Depends(get_current_user),
+    user: User = Depends(get_current_user),
     service: AnalysisService | None = Depends(get_analysis_service),
 ) -> AnalysisListResponse:
     if service is None:
         raise HTTPException(status_code=503, detail="Analysis service is not configured.")
     items = await service.list_for_user(
-        user_id=user.id, limit=limit, offset=offset, exercise_key=exercise_key
+        user_id=str(user.id), limit=limit, offset=offset, exercise_key=exercise_key
     )
     return AnalysisListResponse(items=list(items), limit=limit, offset=offset)
 
@@ -206,26 +200,29 @@ async def list_analyses(
 @router.get("/{analysis_id}", response_model=AnalysisResponse)
 async def get_analysis(
     analysis_id: str,
-    user: CurrentUser = Depends(get_current_user),
+    user: User = Depends(get_current_user),
     service: AnalysisService | None = Depends(get_analysis_service),
 ) -> AnalysisResponse:
     if service is None:
         raise HTTPException(status_code=503, detail="Analysis service is not configured.")
-    analysis = await service.get_for_user(user_id=user.id, analysis_id=analysis_id)
+    analysis = await service.get_for_user(user_id=str(user.id), analysis_id=analysis_id)
     if analysis is None:
         raise HTTPException(status_code=404, detail="Analysis not found.")
     return analysis
 
 
-@router.delete("/{analysis_id}", status_code=204, response_class=Response)
+@router.delete(
+    "/{analysis_id}", status_code=204, response_class=Response,
+    dependencies=[Depends(require_csrf_token)],
+)
 async def delete_analysis(
     analysis_id: str,
-    user: CurrentUser = Depends(get_current_user),
+    user: User = Depends(get_current_user),
     service: AnalysisService | None = Depends(get_analysis_service),
 ) -> Response:
     if service is None:
         raise HTTPException(status_code=503, detail="Analysis service is not configured.")
-    deleted = await service.delete_for_user(user_id=user.id, analysis_id=analysis_id)
+    deleted = await service.delete_for_user(user_id=str(user.id), analysis_id=analysis_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Analysis not found.")
     return Response(status_code=204)

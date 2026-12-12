@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
-from app.services.analysis_store import SqliteAnalysisStore
+from app.services.analysis_store import PostgresAnalysisStore
 
 
 class AnalysisFact(BaseModel):
@@ -28,11 +28,11 @@ class DashboardRepository(Protocol):
     async def list_completed_facts(self, *, user_id: str) -> Sequence[AnalysisFact]: ...
 
 
-class SqliteDashboardRepository:
-    """Temporary dashboard adapter for Wissam's local analysis store; Ramez replaces it with PostgreSQL."""
+class PostgresDashboardRepository:
+    """Read completed, owner-scoped facts from the shared PostgreSQL analysis store."""
 
-    def __init__(self, store: SqliteAnalysisStore | None = None) -> None:
-        self._store = store or SqliteAnalysisStore()
+    def __init__(self, store: PostgresAnalysisStore | None = None) -> None:
+        self._store = store or PostgresAnalysisStore()
 
     async def list_completed_facts(self, *, user_id: str) -> Sequence[AnalysisFact]:
         """Load completed CV results for this user and map them to dashboard facts."""
@@ -41,7 +41,7 @@ class SqliteDashboardRepository:
             AnalysisFact(
                 analysis_id=row["analysis_id"],
                 exercise_key=row["exercise_key"],
-                created_at=datetime.fromtimestamp(row["created_at"], timezone.utc),
+                created_at=row["created_at"],
                 total_reps=row["total_reps"],
                 overall_score=row["overall_score"],
                 mistakes=row["mistakes"],
