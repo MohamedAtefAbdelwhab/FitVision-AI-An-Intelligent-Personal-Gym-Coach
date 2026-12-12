@@ -3,9 +3,37 @@ import { createSample, exercises, samples, type Exercise, type Session } from '.
 import { Badge, Brand, Button, field, Icon, Orb, panel } from './ui';
 import { Dashboard, Details, History, Library, Progress, Report } from './pages';
 import { Analysis, Coach, Plan, Settings, type Message, type Profile } from './workflows';
-import { api, type AnalysisRecord, type DashboardRecord, type WorkoutReportResponse } from './api/client.ts';
+import { api, type AnalysisRecord, type AuthUser, type DashboardRecord, type WorkoutReportResponse } from './api/client.ts';
 
 type Page = 'dashboard' | 'library' | 'details' | 'analysis' | 'progress' | 'coach' | 'plan' | 'history' | 'report' | 'settings' | 'auth';
+type GoogleCredentialResponse = { credential: string };
+type GoogleIdentityApi = {
+  initialize: (options: { client_id: string; callback: (response: GoogleCredentialResponse) => void }) => void;
+  renderButton: (parent: HTMLElement, options: Record<string, string | number | boolean>) => void;
+};
+declare global {
+  interface Window {
+    google?: { accounts: { id: GoogleIdentityApi } };
+  }
+}
+
+let googleScriptPromise: Promise<void> | null = null;
+function loadGoogleIdentityScript(): Promise<void> {
+  if (window.google?.accounts.id) return Promise.resolve();
+  if (!googleScriptPromise) {
+    googleScriptPromise = new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src = 'https://accounts.google.com/gsi/client';
+      script.async = true;
+      script.defer = true;
+      script.onload = () => resolve();
+      script.onerror = () => reject(new Error('Google sign-in could not load. Check your internet connection and try again.'));
+      document.head.appendChild(script);
+    });
+  }
+  return googleScriptPromise;
+}
+
 const navigation = [
   ['dashboard', 'Dashboard', 'dashboard'], ['library', 'Exercise Library', 'dumbbell'], ['analysis', 'Analyze Workout', 'scan'], ['progress', 'My Progress', 'trend'], ['coach', 'AI Coach', 'sparkle'], ['history', 'Workout History', 'history'], ['settings', 'Profile & Settings', 'settings'],
 ] as const;
@@ -39,23 +67,145 @@ function sessionFromAnalysis(record: AnalysisRecord, report?: WorkoutReportRespo
   };
 }
 
-function Auth({ enter }: { enter: () => void }) {
+function Auth({
+  onAuthenticated,
+  onDemo,
+  startupError,
+  onRetry,
+}: {
+  onAuthenticated: (user: AuthUser) => void;
+  onDemo: () => void;
+  startupError?: string;
+  onRetry: () => void;
+}) {
   const [mode, setMode] = useState<'login' | 'signup' | 'reset'>('login');
+  const [displayName, setDisplayName] = useState('');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
   const [notice, setNotice] = useState('');
-  function submit(event: FormEvent<HTMLFormElement>) {
+  const [error, setError] = useState(startupError ?? '');
+  const [submitting, setSubmitting] = useState(false);
+  const [googleSubmitting, setGoogleSubmitting] = useState(false);
+  const googleButtonRef = useRef<HTMLDivElement>(null);
+  const onAuthenticatedRef = useRef(onAuthenticated);
+  const googleSubmittingRef = useRef(false);
+  onAuthenticatedRef.current = onAuthenticated;
+
+  const googleClientId = import.meta.env.VITE_GOOGLE_CLIENT_ID as string | undefined;
+  useEffect(() => {
+    const container = googleButtonRef.current;
+    if (mode === 'reset' || !googleClientId || !container) return;
+    let active = true;
+    let observer: ResizeObserver | null = null;
+    let lastWidth = 0;
+
+    const renderGoogleButton = () => {
+      if (!active || !window.google?.accounts.id) return;
+      const targetWidth = Math.min(400, Math.floor(container.getBoundingClientRect().width));
+      if (!targetWidth || targetWidth === lastWidth) return;
+      lastWidth = targetWidth;
+      container.replaceChildren();
+      window.google.accounts.id.renderButton(container, {
+        type: 'standard', theme: 'outline', size: 'large', text: 'continue_with',
+        shape: 'rectangular', width: targetWidth, logo_alignment: 'left',
+      });
+    };
+
+    void loadGoogleIdentityScript().then(() => {
+      if (!active || !window.google?.accounts.id) return;
+      window.google.accounts.id.initialize({
+        client_id: googleClientId,
+        callback: response => {
+          if (!response.credential || googleSubmittingRef.current) return;
+          googleSubmittingRef.current = true;
+          setGoogleSubmitting(true);
+          setError('');
+          setNotice('');
+          void api.googleLogin(response.credential)
+            .then(user => onAuthenticatedRef.current(user))
+            .catch(cause => setError(cause instanceof Error ? cause.message : 'Google sign-in failed. Please try again.'))
+            .finally(() => {
+              googleSubmittingRef.current = false;
+              setGoogleSubmitting(false);
+            });
+        },
+      });
+      renderGoogleButton();
+      observer = new ResizeObserver(renderGoogleButton);
+      observer.observe(container);
+    }).catch(cause => {
+      if (active) setError(cause instanceof Error ? cause.message : 'Google sign-in could not load.');
+    });
+    return () => {
+      active = false;
+      observer?.disconnect();
+    };
+  }, [googleClientId, mode]);
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (mode === 'reset') setNotice('Password reset is not connected yet. No email was sent.');
-    else setNotice('Real sign-in is waiting for the backend authentication API. Use “Explore demo” to preview the interface.');
+    setError('');
+    setNotice('');
+    if (mode === 'reset') {
+      setNotice('Password recovery is not available yet. No email was sent.');
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const user = mode === 'signup'
+        ? await api.register(displayName, email, password)
+        : await api.login(email, password);
+      onAuthenticated(user);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Authentication failed. Please try again.');
+    } finally {
+      setSubmitting(false);
+    }
   }
-  return <main className="grid min-h-screen lg:grid-cols-[1.05fr_1fr]"><div className="relative hidden min-h-full overflow-hidden border-r border-stroke bg-[#160d26] lg:flex lg:flex-col lg:justify-between lg:p-12">
-    <img src="/fitvision-hero.png" alt="" className="absolute inset-0 h-full w-full object-cover object-[63%_center]" onError={e => { e.currentTarget.hidden = true; }} /><div className="absolute inset-0 bg-gradient-to-t from-base via-base/30 to-base/60" /><div className="relative"><Brand /></div><div className="relative max-w-lg"><Badge><Icon name="sparkle" size={13} /> THE INTELLIGENT WAY TO TRAIN</Badge><h2 className="mt-5 font-display text-6xl leading-[.98] font-bold">Better form.<br /><span className="text-accent">Stronger you.</span></h2><p className="mt-5 text-base text-muted">Review your technique, understand your progress, and know what to work on next.</p></div>
-  </div><div className="flex items-center justify-center px-6 py-12"><div className="w-full max-w-md"><div className="mb-8 lg:hidden"><Brand /></div><Badge>INTERACTIVE PREVIEW</Badge><h1 className="mt-4 font-display text-4xl font-semibold">{mode === 'login' ? 'Welcome back' : mode === 'signup' ? 'Create your account' : 'Forgot your password?'}</h1><p className="mt-2 mb-6 text-muted">This prototype does not create accounts or save credentials. Use example details to explore.</p>
-  <form onSubmit={submit} className="space-y-4" key={mode}>{mode === 'signup' && <label className="grid gap-2">Full name<input className={field} autoComplete="name" placeholder="Alex Morgan" required /></label>}<label className="grid gap-2">Email address<input type="email" className={field} placeholder="alex@example.com" required /></label>{mode !== 'reset' && <label className="grid gap-2">Password<input type="password" className={field} placeholder="At least 8 characters" required minLength={8} /></label>}{mode === 'login' && <div className="flex flex-wrap items-center justify-between gap-2"><label className="flex min-h-11 items-center gap-2"><input type="checkbox" className="accent-violet-500" /> Remember me</label><Button variant="ghost" onClick={() => { setNotice(''); setMode('reset'); }}>Forgot password?</Button></div>}<Button variant="primary" className="w-full" type="submit">{mode === 'reset' ? 'Preview password reset' : mode === 'signup' ? 'Preview sign up' : 'Preview sign in'}</Button></form>
-  {notice && <p role="status" className={`${panel} mt-4 p-3 text-accent`}>{notice}</p>}{mode !== 'reset' && <Button className="mt-3 w-full" onClick={() => setNotice('Google sign-in is not connected in this prototype.')}><span className="font-bold">G</span> Continue with Google</Button>}<div className="mt-5 flex flex-wrap items-center justify-between text-muted"><Button variant="ghost" onClick={() => { setNotice(''); setMode(mode === 'login' ? 'signup' : 'login'); }}>{mode === 'login' ? 'Create an account' : 'Back to sign in'}</Button><Button variant="ghost" onClick={enter}>Explore demo <Icon name="right" size={16} /></Button></div></div></div></main>;
+  return <main className="grid min-h-screen lg:grid-cols-[1.05fr_1fr]">
+    <div className="relative hidden min-h-full overflow-hidden border-r border-stroke bg-[#160d26] lg:flex lg:flex-col lg:justify-between lg:p-12">
+      <img src="/fitvision-hero.png" alt="" className="absolute inset-0 h-full w-full object-cover object-[63%_center]" onError={event => { event.currentTarget.hidden = true; }} />
+      <div className="absolute inset-0 bg-gradient-to-t from-base via-base/30 to-base/60" />
+      <div className="relative"><Brand /></div>
+      <div className="relative max-w-lg"><Badge><Icon name="sparkle" size={13} /> THE INTELLIGENT WAY TO TRAIN</Badge><h2 className="mt-5 font-display text-6xl leading-[.98] font-bold">Better form.<br /><span className="text-accent">Stronger you.</span></h2><p className="mt-5 text-base text-muted">Review your technique, understand your progress, and know what to work on next.</p></div>
+    </div>
+    <div className="flex items-center justify-center px-6 py-12">
+      <div className="w-full max-w-md">
+        <div className="mb-8 lg:hidden"><Brand /></div>
+        <Badge>FITVISION ACCOUNT</Badge>
+        <h1 className="mt-4 font-display text-4xl font-semibold">{mode === 'login' ? 'Welcome back' : mode === 'signup' ? 'Create your account' : 'Forgot your password?'}</h1>
+        <p className="mt-2 mb-6 text-muted">{mode === 'reset' ? 'Password recovery is not connected yet.' : 'Sign in to review your saved workout analysis.'}</p>
+        <form onSubmit={submit} className="space-y-4">
+          {mode === 'signup' && <label className="grid gap-2">Full name<input className={field} autoComplete="name" placeholder="Alex Morgan" value={displayName} onChange={event => setDisplayName(event.target.value)} required maxLength={80} /></label>}
+          <label className="grid gap-2">Email address<input type="email" className={field} autoComplete="email" placeholder="you@example.com" value={email} onChange={event => setEmail(event.target.value)} required /></label>
+          {mode !== 'reset' && <label className="grid gap-2">Password<input type="password" className={field} autoComplete={mode === 'signup' ? 'new-password' : 'current-password'} placeholder="At least 8 characters" value={password} onChange={event => setPassword(event.target.value)} required minLength={mode === 'signup' ? 8 : 1} maxLength={128} /></label>}
+          {mode === 'login' && <div className="flex justify-end"><Button variant="ghost" onClick={() => { setError(''); setNotice(''); setMode('reset'); }}>Forgot password?</Button></div>}
+          <div className="mx-auto w-full max-w-[400px]">
+            <Button variant="primary" className="!h-10 !min-h-10 w-full" type="submit" disabled={submitting}>{submitting ? 'Please wait…' : mode === 'reset' ? 'Check recovery options' : mode === 'signup' ? 'Create account' : 'Sign in'}</Button>
+          </div>
+        </form>
+        {error && <div className={`${panel} mt-4 p-3 text-sm text-warning`} role="alert">{error}{startupError && <Button className="mt-3 w-full" onClick={onRetry}>Retry connection</Button>}</div>}
+        {notice && <p role="status" className={`${panel} mt-4 p-3 text-sm text-accent`}>{notice}</p>}
+        {mode !== 'reset' && (googleClientId
+          ? <div className={`mx-auto mt-3 flex h-10 w-full max-w-[400px] items-center justify-center overflow-hidden ${googleSubmitting ? 'pointer-events-none opacity-60' : ''}`} ref={googleButtonRef} aria-label="Continue with Google" />
+          : <p className={`${panel} mt-3 p-3 text-center text-xs text-muted`}>Google sign-in is not configured. Add VITE_GOOGLE_CLIENT_ID to the frontend environment.</p>)}
+        <div className="mt-5 flex flex-wrap items-center justify-between text-muted">
+          <Button variant="ghost" onClick={() => { setError(''); setNotice(''); setMode(mode === 'login' ? 'signup' : 'login'); }}>{mode === 'login' || mode === 'reset' ? 'Create an account' : 'Back to sign in'}</Button>
+          <Button variant="ghost" onClick={onDemo}>Explore demo <Icon name="right" size={16} /></Button>
+        </div>
+        <p className="mt-4 text-center text-xs text-muted">Sessions use a secure, server-managed sign-in cookie.</p>
+      </div>
+    </div>
+  </main>;
 }
 
 export default function App() {
   const [page, setPage] = useState<Page>(() => pageForPath(window.location.pathname));
+  const [authStatus, setAuthStatus] = useState<'checking' | 'signed-in' | 'signed-out' | 'demo' | 'error'>('checking');
+  const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
+  const [authError, setAuthError] = useState('');
+  const [accountDataLoading, setAccountDataLoading] = useState(false);
   const [openNav, setOpenNav] = useState(false);
   const [popup, setPopup] = useState<'notifications' | 'profile' | null>(null);
   const [unread, setUnread] = useState(true);
@@ -75,9 +225,65 @@ export default function App() {
   const [progressExercise, setProgressExercise] = useState('All exercises');
   const main = useRef<HTMLElement>(null);
   const hasMounted = useRef(false);
+  const returnTo = useRef(window.location.pathname === '/auth' ? '/' : window.location.pathname);
   useEffect(() => { document.title = 'FitVision AI · Fitness Workspace'; }, []);
   useEffect(() => {
     let active = true;
+    async function restoreSession() {
+      try {
+        if (!active) return;
+        await api.bootstrapCsrf();
+        const user = await api.currentUser();
+        if (!active) return;
+        setCurrentUser(user);
+        setProfile(profile => ({ ...profile, name: user.display_name, email: user.email }));
+        setSessions([]);
+        setAccountDataLoading(true);
+        setDemoMode(false);
+        setAuthError('');
+        setAuthStatus('signed-in');
+        const destination = pageForPath(returnTo.current);
+        if (window.location.pathname === '/auth') {
+          window.history.replaceState({}, '', returnTo.current);
+        }
+        if (destination === 'auth') {
+          setPage('dashboard');
+          window.history.replaceState({}, '', '/');
+        } else {
+          setPage(destination);
+        }
+      } catch (cause) {
+        if (!active) return;
+        const status = typeof cause === 'object' && cause !== null && 'status' in cause
+          ? Number(cause.status)
+          : undefined;
+        setCurrentUser(null);
+        setDemoMode(false);
+        if (status === 401) {
+          setAuthStatus('signed-out');
+          if (window.location.pathname !== '/auth') {
+            returnTo.current = window.location.pathname;
+            window.history.replaceState({}, '', '/auth');
+          }
+          setPage('auth');
+          return;
+        }
+        setAuthError(cause instanceof Error ? cause.message : 'Could not connect to FitVision.');
+        setAuthStatus('error');
+        if (window.location.pathname !== '/auth') {
+          returnTo.current = window.location.pathname;
+          window.history.replaceState({}, '', '/auth');
+        }
+        setPage('auth');
+      }
+    }
+    void restoreSession();
+    return () => { active = false; };
+  }, []);
+  useEffect(() => {
+    if (authStatus !== 'signed-in') return;
+    let active = true;
+    setAccountDataLoading(true);
     async function loadAccountData() {
       try {
         const [catalog, analyses, dashboardData] = await Promise.all([
@@ -107,14 +313,27 @@ export default function App() {
         }
       } catch (cause) {
         if (!active) return;
-        setDemoMode(true);
         setDashboard(null);
-        setConnectionNotice(cause instanceof Error ? cause.message : 'Backend is unavailable.');
+        setSessions([]);
+        const status = typeof cause === 'object' && cause !== null && 'status' in cause
+          ? Number(cause.status)
+          : undefined;
+        if (status === 401) {
+          setCurrentUser(null);
+          setAuthStatus('signed-out');
+          returnTo.current = window.location.pathname;
+          window.history.replaceState({}, '', '/auth');
+          setPage('auth');
+          return;
+        }
+        setConnectionNotice(cause instanceof Error ? cause.message : 'Could not load account data.');
+      } finally {
+        if (active) setAccountDataLoading(false);
       }
     }
     void loadAccountData();
     return () => { active = false; };
-  }, []);
+  }, [authStatus]);
   useEffect(() => {
     const handlePopState = () => {
       const parts = window.location.pathname.split('/').filter(Boolean);
@@ -131,6 +350,12 @@ export default function App() {
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
   }, [sessions]);
+  useEffect(() => {
+    if (page === 'auth' && (authStatus === 'signed-in' || authStatus === 'demo')) {
+      window.history.replaceState({ page: 'dashboard' }, '', '/');
+      setPage('dashboard');
+    }
+  }, [authStatus, page]);
   useEffect(() => {
     if (hasMounted.current) main.current?.focus();
     hasMounted.current = true;
@@ -150,6 +375,48 @@ export default function App() {
     const path = pathOverride ?? paths[next];
     if (window.location.pathname !== path) window.history.pushState({ page: next }, '', path);
     setPage(next); setPopup(null); setOpenNav(false); window.scrollTo(0, 0);
+  }
+  function handleAuthenticated(user: AuthUser) {
+    setCurrentUser(user);
+    setProfile(profile => ({ ...profile, name: user.display_name, email: user.email }));
+    setAuthError('');
+    setSessions([]);
+    setAccountDataLoading(true);
+    setDemoMode(false);
+    setAuthStatus('signed-in');
+    const destination = pageForPath(returnTo.current);
+    const target = destination === 'auth' ? 'dashboard' : destination;
+    const targetPath = destination === 'auth' ? '/' : returnTo.current;
+    window.history.replaceState({ page: target }, '', targetPath);
+    setPage(target);
+  }
+  function enterDemo() {
+    setCurrentUser(null);
+    setAuthError('');
+    setDemoMode(true);
+    setSessions(samples);
+    setDashboard(null);
+    setConnectionNotice('');
+    setAuthStatus('demo');
+    go('dashboard', '/');
+  }
+  async function signOut() {
+    if (authStatus === 'signed-in') {
+      try {
+        await api.logout();
+      } catch (cause) {
+        setConnectionNotice(cause instanceof Error ? cause.message : 'Could not sign out. Please try again.');
+        return;
+      }
+    }
+    setCurrentUser(null);
+    setSessions([]);
+    setDashboard(null);
+    setDemoMode(false);
+    setConnectionNotice('');
+    setAuthStatus('signed-out');
+    returnTo.current = '/';
+    go('auth');
   }
   function start(exercise: Exercise | null = null) { setInitial(exercise); go('analysis'); }
   function viewReport(session: Session) { setReport(session); go('report', `/reports/${encodeURIComponent(session.id)}`); }
@@ -178,7 +445,16 @@ export default function App() {
   }
   const initials = profile.name.trim().split(/\s+/).slice(0, 2).map(part => part[0]?.toUpperCase()).join('') || 'A';
   const avatar = (size = 'size-9') => <span className={`${size} relative grid shrink-0 place-items-center overflow-hidden rounded-full border border-[#b183f0]/45 bg-gradient-to-br from-[#7747b1] to-[#402064] text-xs font-bold text-white`}><span aria-hidden="true">{initials}</span>{profile.avatar && <img key={profile.avatar} src={profile.avatar} alt="" className="absolute inset-0 h-full w-full object-cover" onError={e => { e.currentTarget.hidden = true; }} />}</span>;
-  if (page === 'auth') return <Auth enter={() => go('dashboard')} />;
+  if (authStatus === 'checking') return <main className="grid min-h-screen place-items-center bg-base px-6 text-center"><div><Brand /><p className="mt-5 text-muted" role="status">Checking your FitVision session…</p></div></main>;
+  if (authStatus === 'signed-out' || authStatus === 'error' || page === 'auth') {
+    return <Auth
+      onAuthenticated={handleAuthenticated}
+      onDemo={enterDemo}
+      startupError={authStatus === 'error' ? authError : undefined}
+      onRetry={() => window.location.reload()}
+    />;
+  }
+  if (authStatus === 'signed-in' && accountDataLoading) return <main className="grid min-h-screen place-items-center bg-base px-6 text-center"><div><Brand /><p className="mt-5 text-muted" role="status">Loading your workout history…</p></div></main>;
   const label = navigation.find(item => item[0] === page)?.[1] ?? extra[page];
   return <div className="min-h-screen lg:pl-[240px]">
     <a href="#main-content" className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:rounded-lg focus:bg-raised focus:p-3">Skip to content</a>
@@ -193,16 +469,16 @@ export default function App() {
         })}</div>
         <div className="my-5 border-t border-stroke/65" /><button onClick={() => go('plan')} aria-current={page === 'plan' ? 'page' : undefined} className={`flex min-h-11 w-full items-center gap-3 rounded-lg px-3 text-left font-medium ${page === 'plan' ? 'bg-raised text-accent' : 'text-muted hover:bg-raised hover:text-white'}`}><Icon name="calendar" size={18} /> Adaptive Plan</button>
       </nav>
-      <div className="mt-auto p-4"><div className="rounded-xl border border-[#36264b] bg-gradient-to-br from-[#211632] to-[#171023] p-3.5"><div className="flex items-center gap-2"><Icon name="sparkle" size={16} className="text-accent" /><span className="font-semibold text-[#e5d3ff]">FitVision Preview</span></div><p className="mt-1 text-sm leading-relaxed text-muted">Explore with sample data</p></div></div>
+      <div className="mt-auto p-4"><div className="rounded-xl border border-[#36264b] bg-gradient-to-br from-[#211632] to-[#171023] p-3.5"><div className="flex items-center gap-2"><Icon name="sparkle" size={16} className="text-accent" /><span className="font-semibold text-[#e5d3ff]">{demoMode ? 'FitVision Preview' : 'Your workspace'}</span></div><p className="mt-1 text-sm leading-relaxed text-muted">{demoMode ? 'Explore with sample data' : 'Your workout history stays on your account'}</p></div></div>
     </aside>
     <header className="relative z-20 flex h-[70px] items-center justify-between gap-3 border-b border-[#252033] bg-[#0e0b16] px-4 sm:px-7 lg:px-8">
       <div className="flex min-w-0 items-center gap-2.5 sm:gap-3"><Button id="nav-toggle" aria-label="Toggle navigation" aria-expanded={openNav} aria-controls="app-navigation" variant="ghost" className="!px-3 lg:hidden" onClick={() => setOpenNav(!openNav)} icon="menu" /><span className="hidden text-muted sm:inline">Workspace</span><span className="hidden text-[#77638d] sm:inline">/</span><span className="truncate font-semibold">{label}</span></div>
       <div className="flex shrink-0 items-center gap-1.5 sm:gap-3.5"><span className="hidden items-center gap-2 text-muted xl:flex"><Icon name="calendar" size={16} />{new Date().toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' })}</span><button id="notifications-toggle" aria-label="Notifications" aria-expanded={popup === 'notifications'} onClick={() => { setPopup(popup === 'notifications' ? null : 'notifications'); setUnread(false); }} className="relative grid size-11 place-items-center rounded-xl border border-stroke bg-[#171120] text-[#d8c7ec] hover:bg-raised"><Icon name="bell" size={19} />{unread && <span className="absolute top-[9px] right-[10px] size-2 rounded-full bg-[#ad69fd] ring-2 ring-[#171120]" />}</button>
       <button id="profile-toggle" aria-label="Profile menu" aria-expanded={popup === 'profile'} onClick={() => setPopup(popup === 'profile' ? null : 'profile')} className="flex min-h-11 items-center gap-2 rounded-xl px-1.5 text-left hover:bg-raised">{avatar()}<span className="hidden max-w-35 truncate md:block">{profile.name}</span><Icon name="down" size={15} className="text-muted" /></button></div>
-      {popup && <div className={`${panel} absolute top-[61px] right-4 z-30 w-[min(290px,calc(100vw-32px))] p-4 shadow-2xl sm:right-8`}>{popup === 'notifications' ? <><h2 className="font-semibold">Notifications</h2><p className="mt-2 text-muted">You’re all caught up. This preview does not send notifications.</p></> : <div className="grid gap-1"><Button variant="ghost" icon="user" onClick={() => go('settings')}>Profile & settings</Button><Button variant="ghost" icon="logout" onClick={() => go('auth')}>Open sign-in preview</Button></div>}</div>}
+      {popup && <div className={`${panel} absolute top-[61px] right-4 z-30 w-[min(290px,calc(100vw-32px))] p-4 shadow-2xl sm:right-8`}>{popup === 'notifications' ? <><h2 className="font-semibold">Notifications</h2><p className="mt-2 text-muted">You’re all caught up. This preview does not send notifications.</p></> : <div className="grid gap-1"><p className="px-3 py-2 text-sm text-muted">{currentUser?.email ?? 'Demo account'}</p><Button variant="ghost" icon="user" onClick={() => go('settings')}>Profile & settings</Button><Button variant="ghost" icon="logout" onClick={() => void signOut()}>{authStatus === 'demo' ? 'Exit demo' : 'Sign out'}</Button></div>}</div>}
     </header>
     <main id="main-content" ref={main} tabIndex={-1} className="mx-auto max-w-[1536px] px-4 pt-6 pb-10 outline-none sm:px-7 lg:px-8">
-      {connectionNotice && <div role="status" className="mx-auto mt-4 max-w-[1536px] px-4 sm:px-7 lg:px-8"><div className="rounded-xl border border-warning/30 bg-warning/5 p-3 text-sm text-muted">Live account data isn’t available, so preview data is shown. {connectionNotice} The backend login dependency must be connected before protected API calls can succeed.</div></div>}
+      {connectionNotice && <div role="status" className="mx-auto mt-4 max-w-[1536px] px-4 sm:px-7 lg:px-8"><div className="rounded-xl border border-warning/30 bg-warning/5 p-3 text-sm text-muted">{demoMode ? 'Demo mode is showing sample data.' : 'Your account is signed in, but some account data could not be loaded.'} {connectionNotice}</div></div>}
       {page === 'dashboard' && <Dashboard name={profile.name} sessions={sessions} range={range} setRange={setRange} start={() => start()} coach={() => go('coach')} history={() => { setHistoryExercise('All exercises'); go('history'); }} open={viewReport} dashboard={dashboard} demo={demoMode} />}
       {page === 'library' && <Library open={exercise => { setSelected(exercise); go('details', `/exercises/${encodeURIComponent(exercise.key)}`); }} />}
       {page === 'details' && <Details exercise={selected} back={() => go('library')} start={() => start(selected)} />}
@@ -212,7 +488,7 @@ export default function App() {
       {page === 'progress' && <Progress sessions={sessions} initial={progressExercise} open={viewReport} demo={demoMode} />}
       {page === 'coach' && <Coach sessions={sessions} messages={messages} setMessages={setMessages} times={coachTimes} setTimes={setCoachTimes} onAsk={demoMode ? undefined : askAssistant} demo={demoMode} />}
       {page === 'plan' && <Plan />}
-      {page === 'settings' && <Settings profile={profile} save={setProfile} logout={() => go('auth')} avatar={avatar('size-16')} />}
+      {page === 'settings' && <Settings profile={profile} save={setProfile} logout={() => void signOut()} avatar={avatar('size-16')} demo={demoMode} />}
     </main>
   </div>;
 }

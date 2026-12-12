@@ -1,107 +1,209 @@
-"""Purpose: TEMPORARY SQLite storage for analyses and jobs.
-
-Replace with a PostgreSQL implementation of the same methods when app/db and app/models exist.
-"""
+"""Purpose: persist analysis results and claim upload jobs from PostgreSQL."""
 from __future__ import annotations
 
-import json
-import sqlite3
-import time
-from contextlib import closing
-from pathlib import Path
+from datetime import datetime, timedelta, timezone
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
-from app.core.config import settings
+from sqlalchemy import select, update
+from sqlalchemy.orm import Session
 
-SCHEMA = """CREATE TABLE IF NOT EXISTS analyses (
-    id TEXT PRIMARY KEY, user_id TEXT NOT NULL, exercise_key TEXT NOT NULL,
-    status TEXT NOT NULL, video_path TEXT, options TEXT NOT NULL, result TEXT,
-    error_code TEXT, created_at REAL NOT NULL, started_at REAL, completed_at REAL)"""
+from app.db.session import get_session_factory
+from app.models import Analysis
 
 
-class SqliteAnalysisStore:
-    def __init__(self, path: Path | None = None) -> None:
-        self.path = path or Path(settings.upload_temp_dir).parent / "analysis_dev.sqlite3"
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._run(SCHEMA)
+def _uuid(value: str) -> UUID | None:
+    """Parse public string IDs safely so malformed IDs behave like missing records."""
+    try:
+        return UUID(value)
+    except (AttributeError, TypeError, ValueError):
+        return None
 
-    def _run(self, sql: str, args: tuple = ()) -> tuple[list[dict[str, Any]], int]:
-        with closing(sqlite3.connect(self.path, timeout=30)) as db, db:
-            db.row_factory = sqlite3.Row
-            cursor = db.execute(sql, args)
-            return [dict(row) for row in cursor.fetchall()], cursor.rowcount
 
-    def create(self, user_id: str, exercise_key: str, video_path: str, options: dict) -> dict:
-        analysis_id = uuid4().hex
-        self._run("INSERT INTO analyses (id,user_id,exercise_key,status,video_path,options,created_at)"
-                  " VALUES (?,?,?,'queued',?,?,?)",
-                  (analysis_id, user_id, exercise_key, video_path, json.dumps(options), time.time()))
-        return self.get(user_id, analysis_id)
+def _as_row(analysis: Analysis) -> dict[str, Any]:
+    """Map an ORM record to the stable dictionary contract used by API and worker code."""
+    return {
+        "id": str(analysis.id),
+        "user_id": str(analysis.user_id),
+        "exercise_key": analysis.exercise_key,
+        "source_type": analysis.source_type,
+        "status": analysis.status,
+        "video_path": analysis.video_path,
+        "options": analysis.options or {},
+        "result": analysis.result,
+        "error_code": analysis.error_code,
+        "created_at": analysis.created_at,
+        "started_at": analysis.started_at,
+        "completed_at": analysis.completed_at,
+    }
 
-    def save_completed(self, user_id: str, exercise_key: str, options: dict, result: dict) -> str:
-        """Store a live set: there is no video and nothing to queue."""
-        analysis_id, now = uuid4().hex, time.time()
-        self._run("INSERT INTO analyses (id,user_id,exercise_key,status,options,result,created_at,"
-                  "completed_at) VALUES (?,?,?,'completed',?,?,?,?)",
-                  (analysis_id, user_id, exercise_key, json.dumps(options), json.dumps(result), now, now))
-        return analysis_id
 
-    def get(self, user_id: str, analysis_id: str) -> dict | None:
-        rows, _ = self._run("SELECT * FROM analyses WHERE id=? AND user_id=?", (analysis_id, user_id))
-        return rows[0] if rows else None
+class PostgresAnalysisStore:
+    """Shared PostgreSQL repository used by API, live sessions, and workers.
 
-    def list(self, user_id: str, limit: int, offset: int, exercise_key: str | None) -> list[dict]:
-        rows, _ = self._run(
-            "SELECT * FROM analyses WHERE user_id=? AND (? IS NULL OR exercise_key=?)"
-            " ORDER BY created_at DESC LIMIT ? OFFSET ?",
-            (user_id, exercise_key, exercise_key, limit, offset))
-        return rows
+    Each upload analysis is also one queue item. A row lock with SKIP LOCKED lets
+    multiple worker processes claim different queued rows safely.
+    """
+
+    def create(self, user_id: str, exercise_key: str, video_path: str,
+               options: dict[str, Any]) -> dict[str, Any]:
+        analysis = Analysis(
+            id=uuid4(),
+            user_id=UUID(user_id),
+            exercise_key=exercise_key,
+            source_type="upload",
+            status="queued",
+            video_path=video_path,
+            options=options,
+        )
+        with get_session_factory()() as db:
+            db.add(analysis)
+            db.commit()
+            db.refresh(analysis)
+            return _as_row(analysis)
+
+    def save_completed(self, user_id: str, exercise_key: str,
+                       options: dict[str, Any], result: dict[str, Any]) -> str:
+        """Save a live set's final result; live frames and video are never persisted."""
+        analysis = Analysis(
+            id=uuid4(),
+            user_id=UUID(user_id),
+            exercise_key=exercise_key,
+            source_type="live",
+            status="completed",
+            options=options,
+            result=result,
+            created_at=datetime.now(timezone.utc),
+            completed_at=datetime.now(timezone.utc),
+        )
+        with get_session_factory()() as db:
+            db.add(analysis)
+            db.commit()
+        return str(analysis.id)
+
+    def get(self, user_id: str, analysis_id: str) -> dict[str, Any] | None:
+        owner_id, record_id = _uuid(user_id), _uuid(analysis_id)
+        if owner_id is None or record_id is None:
+            return None
+        with get_session_factory()() as db:
+            analysis = db.scalar(select(Analysis).where(
+                Analysis.id == record_id,
+                Analysis.user_id == owner_id,
+            ))
+            return _as_row(analysis) if analysis else None
+
+    def list(self, user_id: str, limit: int, offset: int,
+             exercise_key: str | None) -> list[dict[str, Any]]:
+        owner_id = _uuid(user_id)
+        if owner_id is None:
+            return []
+        statement = select(Analysis).where(Analysis.user_id == owner_id)
+        if exercise_key:
+            statement = statement.where(Analysis.exercise_key == exercise_key)
+        statement = statement.order_by(Analysis.created_at.desc()).limit(limit).offset(offset)
+        with get_session_factory()() as db:
+            return [_as_row(row) for row in db.scalars(statement).all()]
 
     def list_completed_facts(self, user_id: str) -> list[dict[str, Any]]:
-        """Return compact dashboard fields from completed analyses owned by one user."""
-        rows, _ = self._run(
-            "SELECT id, exercise_key, created_at, result FROM analyses "
-            "WHERE user_id=? AND status='completed' ORDER BY created_at",
-            (user_id,),
+        """Return the compact completed-result fields consumed by dashboard aggregation."""
+        owner_id = _uuid(user_id)
+        if owner_id is None:
+            return []
+        statement = (
+            select(Analysis)
+            .where(Analysis.user_id == owner_id, Analysis.status == "completed")
+            .order_by(Analysis.created_at)
         )
-        facts = []
-        for row in rows:
-            result = json.loads(row["result"]) if row["result"] else {}
-            facts.append({
-                "analysis_id": row["id"],
-                "exercise_key": row["exercise_key"],
-                "created_at": row["created_at"],
-                "total_reps": result.get("total_reps"),
-                "overall_score": result.get("overall_score"),
-                "mistakes": result.get("mistakes", []),
-            })
-        return facts
+        with get_session_factory()() as db:
+            rows = db.scalars(statement).all()
+            facts = []
+            for row in rows:
+                result = row.result or {}
+                facts.append({
+                    "analysis_id": str(row.id),
+                    "exercise_key": row.exercise_key,
+                    "created_at": row.created_at,
+                    "total_reps": result.get("total_reps"),
+                    "overall_score": result.get("overall_score"),
+                    "mistakes": result.get("mistakes", []),
+                })
+            return facts
 
-    def delete(self, user_id: str, analysis_id: str) -> dict | None:
-        row = self.get(user_id, analysis_id)
-        if row:
-            self._run("DELETE FROM analyses WHERE id=? AND user_id=?", (analysis_id, user_id))
-        return row
+    def delete(self, user_id: str, analysis_id: str) -> dict[str, Any] | None:
+        owner_id, record_id = _uuid(user_id), _uuid(analysis_id)
+        if owner_id is None or record_id is None:
+            return None
+        with get_session_factory()() as db:
+            analysis = db.scalar(select(Analysis).where(
+                Analysis.id == record_id,
+                Analysis.user_id == owner_id,
+            ))
+            if analysis is None:
+                return None
+            snapshot = _as_row(analysis)
+            db.delete(analysis)
+            db.commit()
+            return snapshot
 
-    def claim_next(self) -> dict | None:
-        """Atomically take the oldest queued job, so two workers never get the same one."""
-        rows, _ = self._run(
-            "UPDATE analyses SET status='processing', started_at=? WHERE id="
-            "(SELECT id FROM analyses WHERE status='queued' ORDER BY created_at LIMIT 1)"
-            " RETURNING *", (time.time(),))
-        return rows[0] if rows else None
+    def claim_next(self) -> dict[str, Any] | None:
+        """Atomically claim the oldest queued analysis without blocking other workers."""
+        with get_session_factory()() as db:
+            statement = (
+                select(Analysis)
+                .where(Analysis.status == "queued")
+                .order_by(Analysis.created_at, Analysis.id)
+                .with_for_update(skip_locked=True)
+                .limit(1)
+            )
+            analysis = db.scalar(statement)
+            if analysis is None:
+                return None
+            analysis.status = "processing"
+            analysis.started_at = datetime.now(timezone.utc)
+            db.commit()
+            db.refresh(analysis)
+            return _as_row(analysis)
 
-    def complete(self, analysis_id: str, result: dict) -> None:
-        self._run("UPDATE analyses SET status='completed', result=?, video_path=NULL, completed_at=?"
-                  " WHERE id=?", (json.dumps(result), time.time(), analysis_id))
+    def complete(self, analysis_id: str, result: dict[str, Any]) -> None:
+        record_id = _uuid(analysis_id)
+        if record_id is None:
+            return
+        with get_session_factory()() as db:
+            db.execute(
+                update(Analysis)
+                .where(Analysis.id == record_id, Analysis.status == "processing")
+                .values(
+                    status="completed",
+                    result=result,
+                    video_path=None,
+                    completed_at=datetime.now(timezone.utc),
+                )
+            )
+            db.commit()
 
     def fail(self, analysis_id: str, error_code: str) -> None:
-        self._run("UPDATE analyses SET status='failed', error_code=?, video_path=NULL, completed_at=?"
-                  " WHERE id=?", (error_code, time.time(), analysis_id))
+        record_id = _uuid(analysis_id)
+        if record_id is None:
+            return
+        with get_session_factory()() as db:
+            db.execute(
+                update(Analysis)
+                .where(Analysis.id == record_id, Analysis.status == "processing")
+                .values(
+                    status="failed",
+                    error_code=error_code,
+                    video_path=None,
+                    completed_at=datetime.now(timezone.utc),
+                )
+            )
+            db.commit()
 
-    def stale(self, older_than_seconds: float) -> list[dict]:
-        """Jobs left in 'processing' by a worker that died."""
-        rows, _ = self._run("SELECT * FROM analyses WHERE status='processing' AND started_at<?",
-                            (time.time() - older_than_seconds,))
-        return rows
+    def stale(self, older_than_seconds: float) -> list[dict[str, Any]]:
+        """Find processing rows whose worker likely stopped before cleanup."""
+        cutoff = datetime.now(timezone.utc) - timedelta(seconds=older_than_seconds)
+        statement = select(Analysis).where(
+            Analysis.status == "processing",
+            Analysis.started_at < cutoff,
+        )
+        with get_session_factory()() as db:
+            return [_as_row(row) for row in db.scalars(statement).all()]

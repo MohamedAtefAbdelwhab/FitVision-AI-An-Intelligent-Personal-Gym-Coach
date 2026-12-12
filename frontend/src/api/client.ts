@@ -8,6 +8,17 @@ export type ExerciseRecord = {
   option_choices?: Record<string, string[]>;
 };
 
+export type AuthUser = {
+  id: string;
+  email: string;
+  display_name: string;
+};
+
+type AuthResponse = {
+  user: AuthUser;
+  csrf_token: string;
+};
+
 export type AnalysisRecord = {
   analysis_id: string;
   exercise_key: string;
@@ -68,6 +79,36 @@ export type DashboardRecord = {
 };
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || '/api/v1').replace(/\/$/, '');
+let csrfToken: string | null = null;
+
+const mutatingMethods = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+async function fetchCsrfToken(): Promise<string> {
+  const response = await fetch(`${API_BASE}/auth/csrf`, {
+    credentials: 'include',
+    headers: { Accept: 'application/json' },
+  });
+  if (!response.ok) {
+    throw new Error(`Could not initialize request security (${response.status}).`);
+  }
+  const body = await response.json() as { csrf_token: string };
+  csrfToken = body.csrf_token;
+  return csrfToken;
+}
+
+function responseError(body: unknown, status: number): Error & { status: number } {
+  const detail = typeof body === 'object' && body !== null && 'detail' in body
+    ? body.detail
+    : undefined;
+  const message = typeof detail === 'string'
+    ? detail
+    : Array.isArray(detail)
+      ? detail.map(item => typeof item === 'object' && item !== null && 'msg' in item
+        ? String(item.msg)
+        : String(item)).join(' ')
+      : `Request failed (${status})`;
+  return Object.assign(new Error(message), { status });
+}
 
 export function liveSocketUrl(exerciseKey: string, options: Record<string, string> = {}): string {
   const url = new URL(`${API_BASE}/live/${encodeURIComponent(exerciseKey)}`, window.location.origin);
@@ -78,22 +119,25 @@ export function liveSocketUrl(exerciseKey: string, options: Record<string, strin
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const isForm = typeof FormData !== 'undefined' && init.body instanceof FormData;
+  const method = (init.method ?? 'GET').toUpperCase();
+  const headers = new Headers(init.headers);
+  headers.set('Accept', headers.get('Accept') ?? 'application/json');
+  if (init.body && !isForm && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  if (mutatingMethods.has(method)) {
+    headers.set('X-CSRF-Token', csrfToken ?? await fetchCsrfToken());
+  }
+
   const response = await fetch(`${API_BASE}${path}`, {
     credentials: 'include',
     ...init,
-    headers: {
-      Accept: 'application/json',
-      ...(init.body && !isForm ? { 'Content-Type': 'application/json' } : {}),
-      ...init.headers,
-    },
+    headers,
   });
 
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
-    const detail = typeof body.detail === 'string' ? body.detail : `Request failed (${response.status})`;
-    const error = new Error(detail) as Error & { status?: number };
-    error.status = response.status;
-    throw error;
+    throw responseError(body, response.status);
   }
   if (response.status === 204) return undefined as T;
   if (response.headers.get('content-type')?.includes('application/json')) return response.json() as Promise<T>;
@@ -101,6 +145,36 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 }
 
 export const api = {
+  bootstrapCsrf: () => fetchCsrfToken(),
+  currentUser: () => request<AuthUser>('/auth/me'),
+  register: async (displayName: string, email: string, password: string) => {
+    const result = await request<AuthResponse>('/auth/register', {
+      method: 'POST',
+      body: JSON.stringify({ display_name: displayName, email, password }),
+    });
+    csrfToken = result.csrf_token;
+    return result.user;
+  },
+  login: async (email: string, password: string) => {
+    const result = await request<AuthResponse>('/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ email, password }),
+    });
+    csrfToken = result.csrf_token;
+    return result.user;
+  },
+  googleLogin: async (credential: string) => {
+    const result = await request<AuthResponse>('/auth/google', {
+      method: 'POST',
+      body: JSON.stringify({ credential }),
+    });
+    csrfToken = result.csrf_token;
+    return result.user;
+  },
+  logout: async () => {
+    await request<{ logged_out: boolean }>('/auth/logout', { method: 'POST' });
+    csrfToken = null;
+  },
   listExercises: () => request<{ items: ExerciseRecord[] }>('/exercises'),
   listAnalyses: (limit = 100) => request<{ items: AnalysisRecord[]; limit: number; offset: number }>(`/analyses?limit=${limit}`),
   getAnalysis: (analysisId: string) => request<AnalysisRecord>(`/analyses/${encodeURIComponent(analysisId)}`),
