@@ -112,4 +112,3 @@ def test_unfinished_last_rep_skips_tempo_check():
     result = check_rep(last, "front", skip_tempo=True)
     assert result is not None
     assert "tempo" not in result["rule_scores"]
-
