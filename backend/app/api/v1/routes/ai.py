@@ -155,6 +155,38 @@ def _gemini_error(exc: Exception) -> HTTPException:
     return HTTPException(status_code=502, detail="Gemini could not complete this request.")
 
 
+def _assistant_context(history: list[AnalysisResponse]) -> list[FitnessContextFact]:
+    """Build bounded assistant facts from completed analyses already scoped to one user."""
+    context: list[FitnessContextFact] = []
+
+    def add_fact(identifier: str, statement: str) -> None:
+        context.append(FitnessContextFact(
+            id=identifier[:80] or "analysis",
+            statement=statement[:500] or "معلومة عن التمرين.",
+        ))
+
+    for analysis in history:
+        if analysis.status != "completed":
+            continue
+        if analysis.total_reps is not None:
+            add_fact(
+                f"{analysis.analysis_id}_reps",
+                f"تحليل {analysis.exercise_key}: عدد التكرارات {analysis.total_reps}.",
+            )
+        if analysis.overall_score is not None:
+            add_fact(
+                f"{analysis.analysis_id}_score",
+                f"تحليل {analysis.exercise_key}: الدرجة {analysis.overall_score:g} من 100.",
+            )
+        for index, mistake in enumerate(analysis.mistakes):
+            prefix = f"تحليل {analysis.exercise_key}: "
+            suffix = f" (تكررت {mistake.occurrences} مرة)."
+            message = mistake.message.strip() or "ملاحظة على الأداء"
+            statement = (prefix + message[:max(1, 500 - len(prefix) - len(suffix))] + suffix)[:500]
+            add_fact(f"{analysis.analysis_id}_mistake_{index}", statement)
+    return context
+
+
 @router.post(
     "/reports/{analysis_id}", response_model=WorkoutReportResponse,
     dependencies=[Depends(require_csrf_token)],
@@ -222,20 +254,7 @@ async def ask_fitness_assistant(
     history = await analysis_service.list_for_user(
         user_id=str(user.id), limit=10, offset=0, exercise_key=None
     )
-    context: list[FitnessContextFact] = []
-    for analysis in history:
-        if analysis.status != "completed":
-            continue
-        if analysis.total_reps is not None:
-            context.append(FitnessContextFact(
-                id=f"{analysis.analysis_id}_reps"[:80],
-                statement=f"تحليل {analysis.exercise_key}: عدد التكرارات {analysis.total_reps}.",
-            ))
-        if analysis.overall_score is not None:
-            context.append(FitnessContextFact(
-                id=f"{analysis.analysis_id}_score"[:80],
-                statement=f"تحليل {analysis.exercise_key}: الدرجة {analysis.overall_score:g} من 100.",
-            ))
+    context = _assistant_context(history)
     try:
         assistant_service = await asyncio.to_thread(get_assistant_service)
         return await asyncio.to_thread(assistant_service.answer, request.question, context)

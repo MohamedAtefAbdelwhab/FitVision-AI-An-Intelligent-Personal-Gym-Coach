@@ -1,5 +1,4 @@
-"""Purpose: call shoulder_press/coach.py headless; scoring stays in coach.py and pose.py."""
-import sys
+"""Purpose: adapt the shoulder-press legacy coach to the shared CV contract."""
 from pathlib import Path
 from typing import Any
 
@@ -20,15 +19,14 @@ class ShoulderPressAdapter(BaseAdapter):
         return [(c["name"], c["cue"]) for c in rep["checks"] if not c["passed"]]
 
     def run_native(self, video_path: Path, options: dict[str, str]) -> dict[str, Any]:
-        sys.path.insert(0, str(Path(__file__).resolve().parent))  # coach.py does "from pose import"
-        from coach import FormCoach
+        from app.cv.exercises.shoulder_press.legacy import FormCoach
 
         from app.cv import runner
 
         coach = FormCoach(view=options["view"], arm=options["arm"], show_window=runner.live)
         if runner.live:
             with runner.headless({}):
-                report = coach.run("0")
+                report = coach.run("0", live=True)
         else:
             report = coach.run(str(video_path))
         for rep in report["reps"]:

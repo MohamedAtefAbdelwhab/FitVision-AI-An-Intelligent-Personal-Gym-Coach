@@ -1,3 +1,333 @@
+"""Pose model, the measurements for one frame, and the maths helpers the checks use."""
+
+import os
+import urllib.request
+import zipfile
+from collections import deque
+from dataclasses import dataclass, replace
+from pathlib import Path
+from time import monotonic
+from typing import Optional
+
+os.environ.setdefault("GLOG_minloglevel", "2")
+
+import cv2
+import mediapipe as mp
+import numpy as np
+from mediapipe.tasks import python
+from mediapipe.tasks.python import vision
+
+MODEL_URL = (
+    "https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
+    "pose_landmarker_lite/float16/1/pose_landmarker_lite.task"
+)
+MODEL_FILENAME = "pose_landmarker_lite.task"
+SMOOTH_WINDOW = 5
+MIN_CONFIDENCE = 0.30
+
+
+def angle_at(a, b, c):
+    u = np.asarray(a, dtype=float) - np.asarray(b, dtype=float)
+    v = np.asarray(c, dtype=float) - np.asarray(b, dtype=float)
+    scale = np.linalg.norm(u) * np.linalg.norm(v)
+    if scale < 1e-8:
+        return float("nan")
+    return float(np.degrees(np.arccos(np.clip(np.dot(u, v) / scale, -1.0, 1.0))))
+
+
+def clamp01(value):
+    return float(min(max(value, 0.0), 1.0))
+
+
+def ramp(value, low, high):
+    """0 at low, 1 at high, straight line between. Works when high is smaller than low."""
+    if value is None or not np.isfinite(value):
+        return float("nan")
+    if high == low:
+        return 1.0 if value >= high else 0.0
+    return clamp01((value - low) / (high - low))
+
+
+def clean(values):
+    arr = np.asarray(list(values), dtype=float)
+    return arr[np.isfinite(arr)]
+
+
+def percentile(values, q, default=float("nan")):
+    arr = clean(values)
+    if arr.size == 0:
+        return default
+    return float(np.percentile(arr, q))
+
+
+def median(values, default=float("nan")):
+    arr = clean(values)
+    if arr.size == 0:
+        return default
+    return float(np.median(arr))
+
+
+def spread(values):
+    arr = clean(values)
+    if arr.size == 0:
+        return float("nan")
+    return float(arr.max() - arr.min())
+
+
+def std(values):
+    arr = clean(values)
+    if arr.size < 2:
+        return float("nan")
+    return float(arr.std())
+
+
+SIDE_POINTS = {
+    "left": {"shoulder": 11, "elbow": 13, "wrist": 15, "hip": 23},
+    "right": {"shoulder": 12, "elbow": 14, "wrist": 16, "hip": 24},
+}
+
+SMOOTHED_FIELDS = (
+    "elbow_angle",
+    "arm_from_torso",
+    "wrist_above_shoulder",
+    "elbow_below_shoulder",
+    "elbow_spread",
+    "wrist_over_elbow",
+    "wrist_drift",
+    "back_arch",
+    "head_forward",
+    "trunk_lean",
+    "left_elbow",
+    "right_elbow",
+)
+
+
+@dataclass
+class FrameFeatures:
+    frame: int
+    time_s: float
+    side: str
+    elbow_angle: float
+    arm_from_torso: float
+    wrist_above_shoulder: float
+    elbow_below_shoulder: float
+    elbow_spread: float
+    wrist_over_elbow: float
+    wrist_drift: float
+    back_arch: float
+    head_forward: float
+    trunk_lean: float
+    left_elbow: float
+    right_elbow: float
+    left_arm_conf: float
+    right_arm_conf: float
+    confidence: float
+
+
+def default_model_path() -> Path:
+    return Path.home() / ".cache" / "shoulder_press_coach" / MODEL_FILENAME
+
+
+def is_valid_task_file(path: Path) -> bool:
+    try:
+        with zipfile.ZipFile(path) as archive:
+            return bool(archive.namelist()) and archive.testzip() is None
+    except (OSError, zipfile.BadZipFile):
+        return False
+
+
+def ensure_model(path: Optional[str] = None) -> Path:
+    """Return a working pose model file, downloading it once if needed."""
+    model_path = Path(path) if path else default_model_path()
+    if is_valid_task_file(model_path):
+        return model_path
+
+    model_path.parent.mkdir(parents=True, exist_ok=True)
+    partial = model_path.with_suffix(".download")
+    print(f"Downloading the MediaPipe pose model to {model_path}")
+    try:
+        urllib.request.urlretrieve(MODEL_URL, partial)
+        if not is_valid_task_file(partial):
+            raise RuntimeError(
+                "The pose model download is incomplete. Check the internet connection and run again."
+            )
+        partial.replace(model_path)
+    finally:
+        if partial.exists():
+            partial.unlink()
+    return model_path
+
+
+def visibility(landmarks, index):
+    return float(np.clip(getattr(landmarks[index], "visibility", 1.0), 0.0, 1.0))
+
+
+def arm_confidence(landmarks, side):
+    ids = SIDE_POINTS[side]
+    return min(visibility(landmarks, ids["shoulder"]), visibility(landmarks, ids["elbow"]), visibility(landmarks, ids["wrist"]))
+
+
+def side_confidence(landmarks, side):
+    ids = SIDE_POINTS[side]
+    return float(np.mean([visibility(landmarks, ids[key]) for key in ("shoulder", "elbow", "wrist", "hip")]))
+
+
+def _image_point(landmarks, index, width, height):
+    point = landmarks[index]
+    return np.array([point.x * width, point.y * height], dtype=float)
+
+
+def extract_features(landmarks, world, side, frame_index, time_s, width, height) -> FrameFeatures:
+    """Angles come from the 3D world landmarks when MediaPipe provides them, positions from the image."""
+    if world is not None:
+        def point(index):
+            p = world[index]
+            return np.array([p.x, p.y, p.z], dtype=float)
+    else:
+        def point(index):
+            return _image_point(landmarks, index, width, height)
+
+    ids = SIDE_POINTS[side]
+    shoulder = point(ids["shoulder"])
+    elbow = point(ids["elbow"])
+    wrist = point(ids["wrist"])
+    hip = point(ids["hip"])
+
+    shoulder_mid = (point(11) + point(12)) / 2.0
+    hip_mid = (point(23) + point(24)) / 2.0
+    torso = shoulder_mid - hip_mid
+    torso_length = float(np.linalg.norm(torso))
+    if torso_length > 1e-8:
+        up = torso / torso_length
+    elif torso.shape[0] == 3:
+        up = np.array([0.0, -1.0, 0.0])
+    else:
+        up = np.array([0.0, -1.0])
+
+    upper_arm = elbow - shoulder
+    arm_from_torso = float(
+        np.degrees(
+            np.arccos(np.clip(np.dot(upper_arm, up) / max(np.linalg.norm(upper_arm), 1e-8), -1.0, 1.0))
+        )
+    )
+
+    image_shoulder = _image_point(landmarks, ids["shoulder"], width, height)
+    image_elbow = _image_point(landmarks, ids["elbow"], width, height)
+    image_wrist = _image_point(landmarks, ids["wrist"], width, height)
+    image_nose = _image_point(landmarks, 0, width, height)
+    image_shoulder_mid = (
+        _image_point(landmarks, 11, width, height) + _image_point(landmarks, 12, width, height)
+    ) / 2.0
+    image_hip_mid = (
+        _image_point(landmarks, 23, width, height) + _image_point(landmarks, 24, width, height)
+    ) / 2.0
+    torso_px = float(np.linalg.norm(image_shoulder_mid - image_hip_mid))
+    if torso_px < 1e-5:
+        torso_px = float(max(height, width)) * 0.25
+    shoulder_width = float(
+        np.linalg.norm(_image_point(landmarks, 11, width, height) - _image_point(landmarks, 12, width, height))
+    )
+
+    # Which way the body faces in the image. Only the side and diagonal views use it.
+    facing = 1.0 if image_nose[0] >= image_shoulder_mid[0] else -1.0
+
+    wrist_above_shoulder = float((image_shoulder[1] - image_wrist[1]) / torso_px)
+    elbow_below_shoulder = float((image_elbow[1] - image_shoulder[1]) / torso_px)
+    elbow_spread = float(abs(image_elbow[0] - image_shoulder_mid[0]) / max(shoulder_width, 1e-5))
+    wrist_over_elbow = float(abs(image_wrist[0] - image_elbow[0]) / torso_px)
+    wrist_drift = float((image_wrist[0] - image_shoulder_mid[0]) / torso_px)
+    back_arch = float(-facing * (image_shoulder_mid[0] - image_hip_mid[0]) / torso_px)
+    head_forward = float(facing * (image_nose[0] - image_shoulder_mid[0]) / torso_px)
+
+    trunk = image_shoulder_mid - image_hip_mid
+    trunk_lean = float(np.degrees(np.arctan2(abs(trunk[0]), abs(trunk[1]) if abs(trunk[1]) > 1e-5 else 1e-5)))
+
+    confidence = min(
+        visibility(landmarks, ids["shoulder"]),
+        visibility(landmarks, ids["elbow"]),
+        visibility(landmarks, ids["wrist"]),
+        visibility(landmarks, ids["hip"]),
+    )
+
+    return FrameFeatures(
+        frame=int(frame_index),
+        time_s=float(time_s),
+        side=side,
+        elbow_angle=angle_at(shoulder, elbow, wrist),
+        arm_from_torso=arm_from_torso,
+        wrist_above_shoulder=wrist_above_shoulder,
+        elbow_below_shoulder=elbow_below_shoulder,
+        elbow_spread=elbow_spread,
+        wrist_over_elbow=wrist_over_elbow,
+        wrist_drift=wrist_drift,
+        back_arch=back_arch,
+        head_forward=head_forward,
+        trunk_lean=trunk_lean,
+        left_elbow=angle_at(point(11), point(13), point(15)),
+        right_elbow=angle_at(point(12), point(14), point(16)),
+        left_arm_conf=arm_confidence(landmarks, "left"),
+        right_arm_conf=arm_confidence(landmarks, "right"),
+        confidence=float(confidence),
+    )
+
+
+class PoseTracker:
+    """Opens the pose model once, reads one frame at a time, and smooths the measurements.
+
+    The smoothing is a rolling median so single jittery frames do not open or close a rep.
+    """
+
+    def __init__(self, model_path: Optional[str] = None, window: int = SMOOTH_WINDOW):
+        self.model_path = ensure_model(model_path)
+        self._landmarker = None
+        self.history = {name: deque(maxlen=window) for name in SMOOTHED_FIELDS}
+
+    def __enter__(self):
+        options = vision.PoseLandmarkerOptions(
+            base_options=python.BaseOptions(model_asset_path=str(self.model_path)),
+            running_mode=vision.RunningMode.VIDEO,
+            num_poses=1,
+            min_pose_detection_confidence=0.35,
+            min_pose_presence_confidence=0.35,
+            min_tracking_confidence=0.35,
+        )
+        self._landmarker = vision.PoseLandmarker.create_from_options(options)
+        return self
+
+    def __exit__(self, *exc_info):
+        if self._landmarker is not None:
+            self._landmarker.close()
+            self._landmarker = None
+
+    def detect(self, frame, timestamp_ms: int):
+        """Landmarks of the first person in the frame, in the image and in the world, or None."""
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+        result = self._landmarker.detect_for_video(image, timestamp_ms)
+        if not result.pose_landmarks:
+            return None, None
+        world = result.pose_world_landmarks[0] if result.pose_world_landmarks else None
+        return result.pose_landmarks[0], world
+
+    def read(self, landmarks, world, side, frame_index, time_s, width, height) -> Optional[FrameFeatures]:
+        features = extract_features(landmarks, world, side, frame_index, time_s, width, height)
+        if not (np.isfinite(features.elbow_angle) and features.confidence >= MIN_CONFIDENCE):
+            return features
+
+        changes = {}
+        for name, bucket in self.history.items():
+            value = getattr(features, name)
+            if value is not None and np.isfinite(value):
+                bucket.append(value)
+            if bucket:
+                changes[name] = float(np.median(bucket))
+        return replace(features, **changes)
+
+    def reset_smoothing(self):
+        """Clear measurements from the previous arm before tracking a newly selected arm."""
+        for bucket in self.history.values():
+            bucket.clear()
+
 """The run loop, the checks and the drawing for the shoulder press coach."""
 
 import json
@@ -9,7 +339,6 @@ from typing import List, Optional
 import cv2
 import numpy as np
 
-from pose import MIN_CONFIDENCE, PoseTracker, median, ramp, side_confidence, spread
 
 VIEWS = ("front", "side", "diagonal")
 ARMS = ("left", "right", "auto")
@@ -21,7 +350,7 @@ AUTO_ARM_FRAMES = 30
 
 # A rep needs this much elbow travel before it counts.
 MIN_REP_RANGE_DEG = 35.0
-MIN_REP_SECONDS = 0.6
+MIN_REP_SECONDS = 0.40
 RETURN_TOLERANCE_DEG = 12.0
 RESTART_DROP_DEG = 12.0
 MAX_PREP_SECONDS = 1.5
@@ -189,9 +518,9 @@ class RepSegmenter:
         self.low_index = None
 
     def step(self, features) -> Optional[list]:
-        angle = features.elbow_angle
-        if angle is None or not np.isfinite(angle):
+        if not is_usable_rep_frame(features):
             return None
+        angle = features.elbow_angle
 
         self.samples.append(features)
 
@@ -257,6 +586,25 @@ def unfinished_rep(segmenter):
     if travel >= MIN_REP_RANGE_DEG and duration >= MIN_REP_SECONDS:
         return list(segmenter.samples)
     return None
+
+
+def is_usable_rep_frame(features) -> bool:
+    """Only finite, sufficiently visible elbow measurements may affect rep state."""
+    return (
+        features is not None
+        and features.elbow_angle is not None
+        and np.isfinite(features.elbow_angle)
+        and features.confidence >= MIN_CONFIDENCE
+    )
+
+
+def frame_timestamp_ms(frame_index, fps, *, live, started_at, now, last_timestamp_ms=-1):
+    """Use monotonic wall time for live capture and media time for video files."""
+    if live:
+        timestamp = int(round(max(0.0, now - started_at) * 1000.0))
+    else:
+        timestamp = int(frame_index * 1000.0 / fps)
+    return max(timestamp, last_timestamp_ms + 1)
 
 
 # What we measure from a rep, and the checks we run on it.
@@ -531,7 +879,7 @@ def summarise(metrics):
     }
 
 
-def check_rep(samples, view, earlier_bottoms=()):
+def check_rep(samples, view, earlier_bottoms=(), *, skip_tempo=False):
     """Run every check this view can measure and blend them into one score."""
     metrics = build_metrics(samples, earlier_bottoms)
     if metrics is None:
@@ -539,6 +887,8 @@ def check_rep(samples, view, earlier_bottoms=()):
 
     applied = []
     for check in CHECKS:
+        if skip_tempo and check["name"] == "tempo":
+            continue
         if view not in check["views"]:
             continue
         score, sentence = check["run"](metrics)
@@ -711,10 +1061,10 @@ class FormCoach:
         self.report_path = report_path
         self.max_frames = max_frames
 
-    def run(self, source: str = "webcam", camera_index: int = 0) -> dict:
-        target = camera_index if source == "webcam" else source
+    def run(self, source: str = "webcam", camera_index: int = 0, *, live: bool = False) -> dict:
+        target = camera_index if live else source
         capture = cv2.VideoCapture(target)
-        if source == "webcam":
+        if live:
             capture.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
             capture.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
         if not capture.isOpened():
@@ -726,7 +1076,7 @@ class FormCoach:
 
         try:
             with PoseTracker(self.model_path) as tracker:
-                report = self.process(capture, tracker, fps, source)
+                report = self.process(capture, tracker, fps, source, live=live)
         finally:
             capture.release()
             if self.show_window:
@@ -737,7 +1087,7 @@ class FormCoach:
             print(f"\nReport written to {self.report_path}")
         return report
 
-    def process(self, capture, tracker, fps: float, source: str) -> dict:
+    def process(self, capture, tracker, fps: float, source: str, *, live: bool = False) -> dict:
         segmenter = RepSegmenter()
         reps = []
         bottoms = []
@@ -753,6 +1103,7 @@ class FormCoach:
         writer = None
         frame_index = 0
         last_timestamp = -1
+        started_at = monotonic()
 
         while True:
             ok, frame = capture.read()
@@ -766,7 +1117,10 @@ class FormCoach:
                 scale = MAX_FRAME_WIDTH / float(width)
                 frame = cv2.resize(frame, (MAX_FRAME_WIDTH, int(height * scale)))
 
-            timestamp = max(int(frame_index * 1000.0 / fps), last_timestamp + 1)
+            timestamp = frame_timestamp_ms(
+                frame_index, fps, live=live, started_at=started_at, now=monotonic(),
+                last_timestamp_ms=last_timestamp,
+            )
             last_timestamp = timestamp
             landmarks, world = tracker.detect(frame, timestamp)
 
@@ -783,12 +1137,13 @@ class FormCoach:
                     if pick != arm:
                         arm = pick
                         segmenter = RepSegmenter()
+                        tracker.reset_smoothing()
                     if len(arm_votes["left"]) >= AUTO_ARM_FRAMES:
                         arm_locked = True
 
                 features = tracker.read(landmarks, world, arm, frame_index,
                                         timestamp / 1000.0, frame.shape[1], frame.shape[0])
-                finished = segmenter.step(features)
+                finished = segmenter.step(features) if is_usable_rep_frame(features) else None
 
                 if finished is not None:
                     result = check_rep(finished, self.view, bottoms)
@@ -834,7 +1189,7 @@ class FormCoach:
 
         last = unfinished_rep(segmenter)
         if last is not None:
-            result = check_rep(last, self.view, bottoms)
+            result = check_rep(last, self.view, bottoms, skip_tempo=True)
             if result is not None:
                 result["rep"] = len(reps) + 1
                 reps.append(result)
@@ -933,3 +1288,51 @@ def print_summary(report):
         for note in report["set_drift"]["notes"]:
             print("   - " + note)
     print("  " + HONESTY_LINE)
+
+
+"""Run the coach on a webcam or a video file."""
+
+import argparse
+
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="shoulder_press_coach",
+        description="Rule based form coach for the dumbbell shoulder press.",
+    )
+    parser.add_argument("source", nargs="?", default="webcam",
+                        help="'webcam' or a path to a video file (default: webcam)")
+    parser.add_argument("--camera", type=int, default=0, help="camera index for the webcam (default: 0)")
+    parser.add_argument("--view", choices=VIEWS, default="front",
+                        help="camera view: front, side or diagonal (default: front)")
+    parser.add_argument("--arm", choices=ARMS, default="auto",
+                        help="arm to follow (default: auto, front and diagonal only)")
+    parser.add_argument("--report", default=None, help="write the checks to a JSON file")
+    parser.add_argument("--save-video", default=None, help="save the annotated video to this path")
+    parser.add_argument("--model", default=None, help="path to the pose model file")
+    parser.add_argument("--headless", action="store_true", help="no window, print to the terminal only")
+    parser.add_argument("--max-frames", type=int, default=None, help="stop after this many frames")
+    args = parser.parse_args(argv)
+
+    if args.view == "side" and args.arm == "auto":
+        parser.error("the side view needs an explicit arm, pass --arm left or --arm right")
+
+    coach = FormCoach(
+        view=args.view,
+        arm=args.arm,
+        model_path=args.model,
+        show_window=not args.headless,
+        save_video=args.save_video,
+        report_path=args.report,
+        max_frames=args.max_frames,
+    )
+    print(f"Setup: {args.source} | {args.view} view | {args.arm} arm")
+    if not args.headless:
+        print("Press q in the window to stop.")
+    coach.run(args.source, args.camera, live=args.source == "webcam")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
