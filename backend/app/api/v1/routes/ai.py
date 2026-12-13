@@ -150,9 +150,29 @@ def _gemini_error(exc: Exception) -> HTTPException:
     if isinstance(exc, RuntimeError) and "GEMINI_API_KEY is not configured" in str(exc):
         return HTTPException(status_code=503, detail="Gemini is not configured on the backend.")
     response = getattr(exc, "response", None)
-    provider_status = getattr(exc, "status_code", None) or getattr(response, "status_code", None)
+    provider_status = (
+        getattr(exc, "status_code", None)
+        or getattr(exc, "code", None)
+        or getattr(response, "status_code", None)
+    )
     log.error("Gemini request failed (type=%s, provider_status=%s).",
               type(exc).__name__, provider_status)
+    status_text = str(provider_status).lower()
+    if "403" in status_text or "permission_denied" in status_text:
+        return HTTPException(
+            status_code=502,
+            detail="Gemini denied this request. Check API key access for the configured Gemini model.",
+        )
+    if "429" in status_text or "resource_exhausted" in status_text:
+        return HTTPException(
+            status_code=503,
+            detail="Gemini's request quota is temporarily exhausted. Try again later.",
+        )
+    if "404" in status_text or "not_found" in status_text:
+        return HTTPException(
+            status_code=503,
+            detail="The configured Gemini model is unavailable for this API key. Check the backend model setting.",
+        )
     return HTTPException(status_code=502, detail="Gemini could not complete this request.")
 
 

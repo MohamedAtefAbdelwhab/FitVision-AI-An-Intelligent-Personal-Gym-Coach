@@ -7,7 +7,7 @@ import asyncio
 import json
 import time
 
-from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect, WebSocketException
 
 from app.api.dependencies import get_current_websocket_user
 from app.cv.live_session import LiveSession
@@ -51,6 +51,9 @@ async def live_analysis(websocket: WebSocket, exercise_key: str,
             kind, data = await asyncio.to_thread(session.receive)
             if kind == "F":
                 await websocket.send_bytes(data)
+                continue
+            if kind == "K":
+                await websocket.send_json({"type": "ready"})
                 continue
             result = json.loads(data)
             if "error_code" not in result:

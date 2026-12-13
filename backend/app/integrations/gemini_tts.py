@@ -18,7 +18,13 @@ class GeminiTTSClient:
             raise RuntimeError("GEMINI_API_KEY is not configured")
         self._client = genai.Client(
             api_key=key,
-            http_options=types.HttpOptions(api_version="v1beta", timeout=REQUEST_TIMEOUT_MS),
+            http_options=types.HttpOptions(
+                api_version="v1beta",
+                timeout=REQUEST_TIMEOUT_MS,
+                # The SDK retries transient 5xx/429 responses five times by default;
+                # those retries can outlive the browser's audio-generation timeout.
+                retry_options=types.HttpRetryOptions(attempts=1),
+            ),
         )
         self._model = model or settings.gemini_tts_model
 

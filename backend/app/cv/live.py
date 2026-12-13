@@ -2,7 +2,7 @@
 
 stdin:  [4-byte length][JPEG] per frame; length 0 ends the set.
 stdout: [b"F" or b"R"][4-byte length][annotated JPEG or result JSON].
-Frames and results stay in memory: no video is ever written.
+K = CV model ready; F = annotated JPEG; R = final result. Frames stay in memory.
 """
 import json
 import os
@@ -79,6 +79,20 @@ def main() -> None:
         runner.live = True
         runner.show = lambda window, image: send(b"F", cv2.imencode(".jpg", image)[1].tobytes())
         adapter = get_adapter(key)
+        from mediapipe.tasks.python import vision
+        original_create = vision.PoseLandmarker.create_from_options
+        ready_sent = False
+
+        def create_when_ready(*args, **kwargs):
+            nonlocal ready_sent
+            landmarker = original_create(*args, **kwargs)
+            if not ready_sent:
+                send(b"K", b"")
+                ready_sent = True
+            return landmarker
+
+        # Every exercise uses MediaPipe PoseLandmarker; signal only after its model loads.
+        vision.PoseLandmarker.create_from_options = staticmethod(create_when_ready)
         with tempfile.NamedTemporaryFile() as unused:  # some scripts want a path to exist
             native = runner.json_safe(adapter.run_native(Path(unused.name), options))
         payload = adapter.to_result(native, options).model_dump(mode="json")

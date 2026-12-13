@@ -25,28 +25,34 @@ SIDE_IDS = {
     "left": {"shoulder": 11, "elbow": 13, "wrist": 15, "hip": 23},
     "right": {"shoulder": 12, "elbow": 14, "wrist": 16, "hip": 24},
 }
-TARGET_FLEXED = 80.0           # elbow angle at the bottom of the rep (was 0% on the old bar)
-TARGET_EXTENDED = 150.0        # elbow angle at lockout (was 100% on the old bar)
+START_POSITION = "flexed"      # cable pushdown: rep starts with elbows bent (~90 deg), presses down to lockout, returns
+                               # use "extended" for movements that start at lockout (skull crusher, overhead extension)
+TARGET_FLEXED = 85.0           # elbow angle at the top of a pushdown (forearms about parallel to the floor)
+TARGET_EXTENDED = 165.0        # elbow angle at full lockout at the bottom (pose estimates rarely read a true 180)
 RANGE_TOLERANCE = 35.0         # degrees away from a target where that part of the score hits 0
+ECCENTRIC_TARGET_S = 1.0       # return phase this long (or longer) gets full "controlled" credit
 # ====================== EDIT ANGLES HERE (end) ======================
 
 MODEL_PATH = Path(__file__).resolve().parent / "pose_landmarker_lite.task"
 MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task"
 
 ALERT_THRESHOLD = 60.0
-MIN_REP_DURATION = 0.40
-MIN_REP_ROM = 25.0
+MIN_REP_DURATION = 0.60
+MIN_REP_ROM = 30.0
 MAX_FRAME_WIDTH = 960
 
 SMOOTH_WINDOW = 5
 RETURN_TOL = 12.0
 RESTART_DROP = 12.0
 MAX_PREP_SECONDS = 1.5
+MAX_DESCENT_SECONDS = 8.0      # keep the start-of-rep peak this long while the elbow is slowly lowering
+DESCENT_GUARD = 8.0            # degrees below the peak at which a descent is considered started
+REP_START_TOL = 1.0            # a rep starts at the last frame within this many degrees of its peak
 AUTO_SIDE_FRAMES = 30
 ARM_CONF_FOR_SYMMETRY = 0.50
 JERK_SPEED_DEG_S = 750.0
 SPEED_STRIDE = 2
-LOW_ROM_DEG = 30.0
+LOW_ROM_DEG = 40.0
 LOW_ROM_SCORE_CAP = 55.0
 
 POSE_PAIRS = [
@@ -134,9 +140,12 @@ def frame_features(landmarks, side, frame_index, elapsed_s, width=1.0, height=1.
     right_elbow = joint_angle(P(right["shoulder"]), P(right["elbow"]), P(right["wrist"]))
 
     trunk_lean = np.nan
-    torso_ids = (left["shoulder"], right["shoulder"], left["hip"], right["hip"])
-    if min(visibility(landmarks, i) for i in torso_ids) >= 0.30:
-        torso_vector = (P(left["shoulder"]) + P(right["shoulder"])) / 2.0 - (P(left["hip"]) + P(right["hip"])) / 2.0
+    # Use every side whose shoulder AND hip are visible (the far side is often hidden in side view).
+    # Same-side pairs only, so a missing landmark never skews the vector sideways.
+    torso_vectors = [P(s_ids["shoulder"]) - P(s_ids["hip"]) for s_ids in (left, right)
+                     if min(visibility(landmarks, s_ids["shoulder"]), visibility(landmarks, s_ids["hip"])) >= 0.30]
+    if torso_vectors:
+        torso_vector = np.mean(torso_vectors, axis=0)
         torso_norm = float(np.linalg.norm(torso_vector))
         if torso_norm > 1e-8:
             trunk_lean = float(np.degrees(np.arccos(np.clip(np.dot(torso_vector, vertical_up) / torso_norm, -1.0, 1.0))))
@@ -189,8 +198,10 @@ def score_rep(samples, camera_view, two_arm, include_descent=True):
 
     angles = np.asarray([row["elbow_angle"] for row in good], dtype=float)
     times = np.asarray([row["time_s"] for row in good], dtype=float)
-    extended_angle = float(np.percentile(angles, 95))
-    flexed_angle = float(np.percentile(angles, 5))
+    # The window is now just the rep itself (and the angles are already median-smoothed), so use the true
+    # extremes; percentiles of a tight window would drop the few frames at the top of the rep.
+    extended_angle = float(np.max(angles))
+    flexed_angle = float(np.min(angles))
     elbow_rom = float(extended_angle - flexed_angle)
 
     trunk_values = np.asarray([row["trunk_lean_deg"] for row in good], dtype=float)
@@ -198,10 +209,16 @@ def score_rep(samples, camera_view, two_arm, include_descent=True):
     trunk_mean = float(np.mean(trunk_values)) if len(trunk_values) else np.nan
     trunk_sway = float(np.ptp(trunk_values)) if len(trunk_values) else np.nan
 
-    # Descent = from the last near-extended frame until the elbow reaches its deepest point.
-    flexed_index = int(np.nonzero(angles <= flexed_angle + 5.0)[0][0])
-    extended_frames = np.nonzero(angles[:flexed_index + 1] >= extended_angle - 5.0)[0]
-    start_index = int(extended_frames[-1]) if len(extended_frames) else 0
+    # Controlled phase = the elbow bending back down, from the end of lockout to the flexed position.
+    if START_POSITION == "flexed":
+        # pushdown: window = start (flexed) -> lockout -> return, so look AFTER the last lockout frame.
+        start_index = int(np.nonzero(angles >= extended_angle - 5.0)[0][-1])
+        reached = np.nonzero(angles[start_index:] <= flexed_angle + 5.0)[0]
+        flexed_index = start_index + int(reached[0]) if len(reached) else len(angles) - 1
+    else:
+        flexed_index = int(np.nonzero(angles <= flexed_angle + 5.0)[0][0])
+        extended_frames = np.nonzero(angles[:flexed_index + 1] >= extended_angle - 5.0)[0]
+        start_index = int(extended_frames[-1]) if len(extended_frames) else 0
     descent_seconds = max(0.0, float(times[flexed_index] - times[start_index]))
 
     max_angle_speed = np.nan
@@ -224,16 +241,23 @@ def score_rep(samples, camera_view, two_arm, include_descent=True):
         + 0.25 * clip01((extended_angle - (TARGET_EXTENDED - RANGE_TOLERANCE)) / RANGE_TOLERANCE)
         + 0.25 * clip01(((TARGET_FLEXED + RANGE_TOLERANCE) - flexed_angle) / RANGE_TOLERANCE)
     )
+    short_lockout = extended_angle < TARGET_EXTENDED - 25.0
+    short_flexion = flexed_angle > TARGET_FLEXED + 25.0
+    range_tips = []
+    if short_lockout:
+        range_tips.append("Press all the way down until your arms are fully straight.")
+    if short_flexion:
+        range_tips.append("Let the handle come back up until your elbows are bent about 90 degrees.")
     add_rule("elbow_range", rom_score, 0.40,
-             "Use a fuller range: bend the elbow deeper, then extend all the way at the top.")
+             " ".join(range_tips) or "Use a fuller range: about 90 degrees at the top, fully straight at the bottom.")
 
     if camera_view in {"side", "diagonal"} and np.isfinite(trunk_sway):
         add_rule("torso_stability", clip01((25.0 - trunk_sway) / 15.0), 0.20,
                  "Keep your torso steady; avoid rocking or swinging during the rep.")
 
     if include_descent:
-        add_rule("controlled_descent", clip01(descent_seconds / 0.60), 0.15,
-                 "Lower with control; avoid dropping quickly.")
+        add_rule("controlled_descent", clip01(descent_seconds / ECCENTRIC_TARGET_S), 0.15,
+                 "Control the return: let the handle rise slowly instead of letting the weight pull your arms up.")
 
     if np.isfinite(max_angle_speed):
         add_rule("smoothness", clip01((JERK_SPEED_DEG_S - max_angle_speed) / (JERK_SPEED_DEG_S - 400.0)), 0.10,
@@ -262,7 +286,7 @@ def score_rep(samples, camera_view, two_arm, include_descent=True):
     comments = []
     for rule in rules:
         if rule["name"] == "elbow_range":
-            if low_rom or extended_angle < TARGET_EXTENDED - 25.0 or flexed_angle > TARGET_FLEXED + 25.0:
+            if low_rom or short_lockout or short_flexion:
                 comments.append(rule["comment"])
         elif rule["score"] < 0.55:
             comments.append(rule["comment"])
@@ -287,24 +311,39 @@ def score_rep(samples, camera_view, two_arm, include_descent=True):
     }
 
 
+REP_SIGN = -1.0 if START_POSITION == "flexed" else 1.0
+
+
+def rep_value(sample):
+    # The rep state machine always works on a signal whose "start position" is the HIGH end, so the same
+    # logic serves both exercises. The stored samples keep the real elbow angle.
+    return REP_SIGN * sample["elbow_angle"]
+
+
 def new_segmenter():
     return {"phase": "extended", "rep_samples": [], "ext_peak": None, "flex_min": None,
-            "post_peak": None, "post_peak_idx": None}
+            "post_peak": None, "post_peak_idx": None, "start_idx": 0}
 
 
 def segment_step(state, row):
     # Advance the rep state machine by one smoothed frame.
     # Returns the finished rep's samples when a valid rep closes, else None.
-    elbow = row["elbow_angle"]
+    elbow = rep_value(row)
     samples = state["rep_samples"]
 
     if state["phase"] == "extended":
         samples.append(row)
-        cutoff = row["time_s"] - MAX_PREP_SECONDS
+        # While the elbow is lowering away from the peak, don't let the window slide past that peak:
+        # otherwise a slow (controlled) descent keeps "forgetting" its own start and is never detected.
+        descending = max(rep_value(sample) for sample in samples) - elbow >= DESCENT_GUARD
+        cutoff = row["time_s"] - (MAX_DESCENT_SECONDS if descending else MAX_PREP_SECONDS)
         while len(samples) > 1 and samples[0]["time_s"] < cutoff:
             samples.pop(0)
-        state["ext_peak"] = max(sample["elbow_angle"] for sample in samples)
+        state["ext_peak"] = max(rep_value(sample) for sample in samples)
         if state["ext_peak"] - elbow >= MIN_REP_ROM:
+            # The rep itself starts where the elbow left the peak; earlier frames are only idle/prep time.
+            state["start_idx"] = max((i for i, sample in enumerate(samples)
+                                      if rep_value(sample) >= state["ext_peak"] - REP_START_TOL), default=0)
             state["phase"] = "flexed"
             state["flex_min"] = elbow
             state["post_peak"], state["post_peak_idx"] = elbow, len(samples) - 1
@@ -323,11 +362,12 @@ def segment_step(state, row):
     if not (back_to_start or started_next):
         return None
 
+    start = state["start_idx"]
     if back_to_start:
-        rep, carry = samples, [row]
+        rep, carry = samples[start:], [row]
     else:
         split = state["post_peak_idx"]
-        rep, carry = samples[:split + 1], samples[split:]
+        rep, carry = samples[start:split + 1], samples[split:]
 
     duration = rep[-1]["time_s"] - rep[0]["time_s"]
     excursion = state["ext_peak"] - state["flex_min"]
@@ -335,7 +375,7 @@ def segment_step(state, row):
 
     state.update(new_segmenter())
     state["rep_samples"] = carry
-    state["ext_peak"] = max(sample["elbow_angle"] for sample in carry)
+    state["ext_peak"] = max(rep_value(sample) for sample in carry)
     return finished
 
 
@@ -565,7 +605,7 @@ def run():
     finally:
         capture.release()
 
-    final_samples = segmenter["rep_samples"]
+    final_samples = segmenter["rep_samples"][segmenter["start_idx"]:]
     if segmenter["phase"] == "flexed" and final_samples and segmenter["flex_min"] is not None:
         final_rom = segmenter["ext_peak"] - segmenter["flex_min"]
         final_duration = final_samples[-1]["time_s"] - final_samples[0]["time_s"]

@@ -51,6 +51,11 @@ class AnalysisListResponse(BaseModel):
     offset: int
 
 
+class LiveUploadResponse(BaseModel):
+    uploaded: Literal[True] = True
+    size_bytes: int
+
+
 class AnalysisService(Protocol):
     """Contract for Wissam's persistent analysis and job service."""
 
@@ -122,6 +127,27 @@ async def _copy_upload(video: UploadFile) -> Path:
     except Exception:
         target.unlink(missing_ok=True)
         raise
+
+
+@router.post(
+    "/live-upload", response_model=LiveUploadResponse, status_code=201,
+    dependencies=[Depends(require_csrf_token)],
+)
+async def confirm_live_upload(
+    video: UploadFile = File(...),
+    user: User = Depends(get_current_user),
+) -> LiveUploadResponse:
+    """Receive the complete video before the browser starts frame-by-frame live analysis."""
+    del user  # Authentication is required; this endpoint does not create an analysis record.
+    video_path: Path | None = None
+    try:
+        video_path = await _copy_upload(video)
+        size_bytes = video_path.stat().st_size
+        return LiveUploadResponse(size_bytes=size_bytes)
+    finally:
+        if video_path is not None:
+            video_path.unlink(missing_ok=True)
+        await video.close()
 
 
 @router.post(

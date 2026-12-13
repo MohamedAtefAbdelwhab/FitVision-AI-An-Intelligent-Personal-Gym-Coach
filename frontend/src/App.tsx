@@ -246,7 +246,7 @@ function Auth({
         {notice && <p role="status" className={`${panel} mt-4 p-3 text-sm text-accent`}>{notice}</p>}
         {mode !== 'reset' && (googleClientId
           ? <div className={`mx-auto mt-3 flex h-10 w-full max-w-[400px] items-center justify-center overflow-hidden ${googleSubmitting ? 'pointer-events-none opacity-60' : ''}`} ref={googleButtonRef} aria-label="Continue with Google" />
-          : <p className={`${panel} mt-3 p-3 text-center text-xs text-muted`}>Google sign-in is not configured. Add VITE_GOOGLE_CLIENT_ID to the frontend environment.</p>)}
+          : <p className={`${panel} mt-3 p-3 text-center text-xs text-muted`}>Google sign-in needs the same OAuth Web client ID in frontend/.env.local (VITE_GOOGLE_CLIENT_ID) and backend/.env (GOOGLE_CLIENT_ID). Restart Vite and the backend after setting it.</p>)}
         <div className="mt-5 flex flex-wrap items-center justify-between text-muted">
           <Button variant="ghost" onClick={() => { setError(''); setNotice(''); setMode(mode === 'login' ? 'signup' : 'login'); }}>{mode === 'login' || mode === 'reset' ? 'Create an account' : 'Back to sign in'}</Button>
           <Button variant="ghost" onClick={onDemo}>Explore demo <Icon name="right" size={16} /></Button>
