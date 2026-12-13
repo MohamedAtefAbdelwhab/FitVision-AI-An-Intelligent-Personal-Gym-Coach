@@ -25,7 +25,13 @@ class GeminiClient:
         )
         self._model = model or settings.gemini_text_model
 
-    def generate_structured(self, prompt: str, response_schema: type[T]) -> T:
+    def generate_structured(
+        self,
+        prompt: str | list[dict[str, object]],
+        response_schema: type[T],
+        *,
+        system_instruction: str | None = None,
+    ) -> T:
         """Ask Gemini for JSON and validate it against the caller's Pydantic schema."""
         response = self._client.models.generate_content(
             model=self._model,
@@ -34,6 +40,7 @@ class GeminiClient:
                 response_mime_type="application/json",
                 response_schema=response_schema,
                 temperature=0.2,
+                system_instruction=system_instruction,
             ),
         )
         if not response.text:

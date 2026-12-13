@@ -9,6 +9,13 @@ class FitnessContextFact(BaseModel):
     statement: str = Field(min_length=1, max_length=500)
 
 
+class AssistantTurn(BaseModel):
+    """A bounded prior user/coach message used only to preserve chat continuity."""
+
+    role: str = Field(pattern="^(user|assistant)$")
+    text: str = Field(min_length=1, max_length=1000)
+
+
 class AssistantReply(BaseModel):
     """Assistant answer plus IDs for any personal-history facts it uses."""
 

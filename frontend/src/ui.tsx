@@ -63,8 +63,27 @@ const poses = [
   [118,39,105,54,88,83,119,88,122,113,132,63,158,62],
   [104,38,107,57,108,91,93,113,124,113,119,31,106,19],
 ];
+const exerciseArtSources = [
+  { id: 'dumbbell-side-bend', frames: ['hold'] },
+  { id: 'biceps-curl', frames: ['start', 'end'] },
+  { id: 'lateral-raises', frames: ['start', 'end'] },
+  { id: 'dumbbell-shoulder-press', frames: ['start', 'end'] },
+  { id: 'dumbbell-row', frames: ['start', 'end'] },
+  { id: 'overhead-triceps-extension', frames: ['start', 'end'] },
+  { id: 'push-up', frames: ['start', 'end'] },
+];
+const exerciseArtRoot = 'https://raw.githubusercontent.com/MarvinNazari/exercise-images/2786aefa4b36a08faeca8114e0d1eb0af3ef6732/images';
 export function ExerciseArt({ index }: { index: number }) {
+  const [failed, setFailed] = useState(false);
   const id = useId();
+  const source = exerciseArtSources[index] ?? exerciseArtSources[0];
+  if (!failed) return <div aria-hidden="true" className={`relative grid h-full w-full ${source.frames.length === 1 ? 'grid-cols-1' : 'grid-cols-2'} overflow-hidden bg-gradient-to-br from-[#12111b] via-[#17121f] to-[#100e18]`}>
+    <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_50%_60%,#8f45db38,transparent_68%)]" />
+    {source.frames.map((frame, frameIndex) => <div key={frame} className={`relative min-w-0 overflow-hidden ${frameIndex > 0 ? 'border-l border-white/10' : ''}`}>
+      <img loading="lazy" src={`${exerciseArtRoot}/${source.id}/${frame}.webp`} alt="" className="h-full w-full object-contain hue-rotate-[38deg] saturate-[1.12]" onError={() => setFailed(true)} />
+      <span className="absolute bottom-2 left-1/2 -translate-x-1/2 rounded-full border border-white/10 bg-black/55 px-2 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-white/80">{source.frames.length === 1 ? 'Form guide' : frameIndex === 0 ? 'Start' : 'Finish'}</span>
+    </div>)}
+  </div>;
   const [hx,hy,sx,sy,bx,by,kx,ky,fx,fy,ex,ey,wx,wy] = poses[index] ?? poses[0];
   return <svg aria-hidden="true" viewBox="0 0 210 132" className="h-full w-full" fill="none"><defs><radialGradient id={id}><stop stopColor="#7e39d1" stopOpacity=".6" /><stop offset="1" stopColor="#391963" stopOpacity="0" /></radialGradient></defs><ellipse cx="104" cy="67" rx="101" ry="70" fill={`url(#${id})`} /><ellipse cx="107" cy="111" rx="72" ry="10" stroke="#9b65e0" strokeOpacity=".28" /><circle cx="106" cy="65" r="52" stroke="#a973fc" strokeOpacity=".25" strokeDasharray="4 6" /><path d="M21 103h168M105 9v109" stroke="#8e5bcb" strokeOpacity=".2" /><path d={`M${sx} ${sy}L${bx} ${by} ${kx} ${ky} ${fx} ${fy} M${bx} ${by}l-9 21-12 4 M${sx} ${sy}L${ex} ${ey} ${wx} ${wy}`} stroke="#5e2d99" strokeWidth="16" strokeLinecap="round" strokeLinejoin="round" /><path d={`M${sx} ${sy}L${bx} ${by} ${kx} ${ky} ${fx} ${fy} M${sx} ${sy}L${ex} ${ey} ${wx} ${wy}`} stroke="#c99bff" strokeWidth="4" strokeLinecap="round" strokeLinejoin="round" /><circle cx={hx} cy={hy} r="9" fill="#ac69f3" stroke="#efdbff" strokeWidth="2" />{[[sx,sy],[bx,by],[kx,ky],[ex,ey],[wx,wy]].map(([x,y],i) => <circle key={i} cx={x} cy={y} r="3.5" fill="#eddbff" />)}</svg>;
 }

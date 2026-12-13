@@ -188,5 +188,5 @@ export const api = {
   },
   createReport: (analysisId: string) => request<WorkoutReportResponse>(`/reports/${encodeURIComponent(analysisId)}`, { method: 'POST' }),
   createReportAudio: (analysisId: string, spokenText: string) => request<Blob>(`/reports/${encodeURIComponent(analysisId)}/audio`, { method: 'POST', headers: { Accept: 'audio/wav' }, body: JSON.stringify({ spoken_text: spokenText }) }),
-  askAssistant: (question: string) => request<{ answer: string; based_on: string[] }>('/assistant', { method: 'POST', body: JSON.stringify({ question }) }),
+  askAssistant: (question: string, history: { role: 'user' | 'assistant'; text: string }[] = []) => request<{ answer: string; based_on: string[] }>('/assistant', { method: 'POST', body: JSON.stringify({ question, history: history.slice(-8) }) }),
 };

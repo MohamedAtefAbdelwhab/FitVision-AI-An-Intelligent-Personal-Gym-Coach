@@ -16,7 +16,7 @@ from app.api.v1.routes.analyses import AnalysisResponse, get_analysis_service
 from app.api.v1.routes.exercises import EXERCISE_BY_KEY
 from app.models import User
 from app.schemas.ai import AnalysisFacts, EvidenceFact, WorkoutReport
-from app.schemas.assistant import AssistantReply, FitnessContextFact
+from app.schemas.assistant import AssistantReply, AssistantTurn, FitnessContextFact
 from app.services.analysis_service import AnalysisService
 
 router = APIRouter()
@@ -53,9 +53,10 @@ class WorkoutReportResponse(BaseModel):
 
 
 class AssistantRequest(BaseModel):
-    """One bounded question for the authenticated user's fitness assistant."""
+    """A question and small recent transcript for the authenticated fitness assistant."""
 
     question: str = Field(min_length=1, max_length=2000)
+    history: list[AssistantTurn] = Field(default_factory=list, max_length=8)
 
     @field_validator("question")
     @classmethod
@@ -257,6 +258,8 @@ async def ask_fitness_assistant(
     context = _assistant_context(history)
     try:
         assistant_service = await asyncio.to_thread(get_assistant_service)
-        return await asyncio.to_thread(assistant_service.answer, request.question, context)
+        return await asyncio.to_thread(
+            assistant_service.answer, request.question, context, request.history
+        )
     except Exception as exc:
         raise _gemini_error(exc) from exc

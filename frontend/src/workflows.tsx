@@ -257,7 +257,7 @@ function Dialog({ title, close, children }: { title: string; close: () => void; 
   useEffect(() => { dialog.current?.showModal(); }, []);
   return <dialog ref={dialog} onCancel={event => { event.preventDefault(); close(); }} aria-label={title} className={`${panel} m-auto w-[min(420px,calc(100vw-24px))] p-5 text-foreground shadow-2xl backdrop:bg-black/70`}><div className="mb-3 flex items-center justify-between gap-3"><h2 className="font-display text-2xl font-semibold">{title}</h2><Button variant="ghost" icon="close" aria-label="Close dialog" onClick={close} /></div>{children}</dialog>;
 }
-export function Coach({ sessions, messages, setMessages, times, setTimes, onAsk, demo = false }: { sessions: Session[]; messages: Message[]; setMessages: Dispatch<SetStateAction<Message[]>>; times: boolean; setTimes: (value: boolean) => void; onAsk?: (question: string) => Promise<string>; demo?: boolean }) {
+export function Coach({ sessions, messages, setMessages, times, setTimes, onAsk, demo = false }: { sessions: Session[]; messages: Message[]; setMessages: Dispatch<SetStateAction<Message[]>>; times: boolean; setTimes: (value: boolean) => void; onAsk?: (question: string, history: Message[]) => Promise<string>; demo?: boolean }) {
   const [draft, setDraft] = useState('');
   const [typing, setTyping] = useState(false);
   const [settings, setSettings] = useState(false);
@@ -271,7 +271,7 @@ export function Coach({ sessions, messages, setMessages, times, setTimes, onAsk,
     setMessages(current => [...current, { id, role: 'user', text: trimmed, time: new Date() }]);
     setDraft(''); setTyping(true);
     try {
-      const answer = onAsk ? await onAsk(trimmed) : coachReply(trimmed, sessions);
+      const answer = onAsk ? await onAsk(trimmed, messages.slice(-8)) : coachReply(trimmed, sessions);
       setMessages(current => [...current, { id: id + 1, role: 'coach', text: answer, time: new Date() }]);
     } catch (cause) {
       setMessages(current => [...current, { id: id + 1, role: 'coach', text: cause instanceof Error ? cause.message : 'The assistant is unavailable right now.', time: new Date() }]);
@@ -284,7 +284,7 @@ export function Coach({ sessions, messages, setMessages, times, setTimes, onAsk,
     <div ref={chat} role="log" aria-label="Coach conversation" className="h-[min(46vh,460px)] min-h-56 space-y-4 overflow-y-auto p-4 sm:p-6"><div className="flex items-start gap-2"><span className="grid size-8 shrink-0 place-items-center rounded-lg bg-raised text-accent"><Icon name="sparkle" size={16} /></span><div className="max-w-[min(85%,620px)] rounded-2xl rounded-tl-sm border border-stroke bg-raised px-4 py-3"><p>أهلاً! أقدر أساعدك في أسئلة التمرين وأراجع تقدمك من جلساتك المسجلة.</p>{demo && <p className="mt-2 text-muted">الردود في وضع المعاينة مبنية على بيانات تجريبية.</p>}</div></div>
     {messages.map(message => <div key={message.id} className={`flex items-start gap-2 ${message.role === 'user' ? 'justify-end' : ''}`}>{message.role === 'coach' && <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-raised text-accent"><Icon name="sparkle" size={16} /></span>}<div className={`max-w-[min(85%,620px)] rounded-2xl border px-4 py-3 ${message.role === 'user' ? 'rounded-tr-sm border-stroke bg-card' : 'rounded-tl-sm border-stroke bg-raised'}`}><span className="sr-only">{message.role === 'user' ? 'You: ' : 'FitVision Coach: '}</span><p className="break-words leading-relaxed">{message.text}</p>{times && <p className="mt-1 text-muted">{timeLabel(message.time)}</p>}</div></div>)}
     {typing && <p className="animate-pulse pl-10 text-accent">Coach is preparing a reply…</p>}</div>
-    <div className="border-t border-stroke p-4 sm:p-5"><div className="mb-3 flex flex-wrap gap-2">{questions.map(question => <Button key={question} disabled={typing} onClick={() => void send(question)}>{question}</Button>)}</div><form className="flex gap-2" onSubmit={event => { event.preventDefault(); void send(draft); }}><input className={field} value={draft} onChange={event => setDraft(event.target.value)} aria-label="Message FitVision Coach" placeholder="Ask about your training…" maxLength={500} /><Button type="submit" icon="send" variant="primary" disabled={typing || !draft.trim()} aria-label="Send message" /></form></div></section>
+    <div className="border-t border-stroke p-4 sm:p-5"><div className="mb-3 flex flex-wrap gap-2">{questions.map(question => <Button key={question} disabled={typing} onClick={() => void send(question)}>{question}</Button>)}</div><form className="flex gap-2" onSubmit={event => { event.preventDefault(); void send(draft); }}><input className={field} value={draft} onChange={event => setDraft(event.target.value)} aria-label="Message FitVision Coach" placeholder="Ask your coach about training…" maxLength={500} /><Button type="submit" icon="send" variant="primary" disabled={typing || !draft.trim()} aria-label="Send message" /></form></div></section>
     {settings && <Dialog title="Conversation settings" close={closeSettings}><label className="flex min-h-11 items-center gap-3"><input type="checkbox" checked={times} onChange={e => setTimes(e.target.checked)} className="accent-violet-500" /> Show message timestamps</label><Button className="mt-3" disabled={typing || !messages.length} icon="history" onClick={() => { setMessages([]); closeSettings(); }}>Clear preview conversation</Button></Dialog>}</>;
 }
 
@@ -299,25 +299,40 @@ export function Plan() {
 }
 
 export type Profile = { name: string; email: string; goal: string; reminders: boolean; summaries: boolean; avatar: string };
-export function Settings({ profile, save, logout, avatar, demo = false }: { profile: Profile; save: (profile: Profile) => void; logout: () => void; avatar: ReactNode; demo?: boolean }) {
+export function Settings({ profile, save, logout, avatar, demo = false }: { profile: Profile; save: (profile: Profile) => boolean; logout: () => void; avatar: ReactNode; demo?: boolean }) {
   const [draft, setDraft] = useState(profile);
   const [notice, setNotice] = useState('');
   const [security, setSecurity] = useState(false);
   const securityButton = useRef<HTMLButtonElement>(null);
-  function submit(event: FormEvent<HTMLFormElement>) { event.preventDefault(); if (!draft.name.trim()) { setNotice('Enter a name before saving.'); return; } save({ ...draft, name: draft.name.trim() }); setNotice('Changes applied for this preview session only.'); }
-  function selectAvatar(file: File | undefined) {
+  function submit(event: FormEvent<HTMLFormElement>) { event.preventDefault(); if (!draft.name.trim()) { setNotice('Enter a name before saving.'); return; } const saved = save({ ...draft, name: draft.name.trim() }); setNotice(saved ? 'Profile saved in this browser for this account.' : 'Changes apply only until you close this page because browser storage is unavailable.'); }
+  async function selectAvatar(file: File | undefined) {
     if (!file) return;
-    if (!file.type.startsWith('image/') || file.size > 2 * 1024 * 1024) { setNotice('Choose an image under 2 MB.'); return; }
-    const reader = new FileReader();
-    reader.onload = () => { setDraft(value => ({ ...value, avatar: String(reader.result) })); setNotice('Picture selected. Save preview changes to apply it.'); };
-    reader.onerror = () => setNotice('This image could not be read. Try a different file.');
-    reader.readAsDataURL(file);
+    if (!file.type.startsWith('image/') || file.size > 8 * 1024 * 1024) { setNotice('Choose an image under 8 MB.'); return; }
+    const source = URL.createObjectURL(file);
+    try {
+      const image = new Image();
+      image.src = source;
+      await image.decode();
+      const scale = Math.min(1, 480 / Math.max(image.naturalWidth, image.naturalHeight));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+      canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+      const context = canvas.getContext('2d');
+      if (!context) throw new Error('Image preview is unavailable.');
+      context.drawImage(image, 0, 0, canvas.width, canvas.height);
+      setDraft(value => ({ ...value, avatar: canvas.toDataURL('image/jpeg', 0.78) }));
+      setNotice('Picture selected. Save to keep it on this device.');
+    } catch {
+      setNotice('This image could not be opened. Try another JPG, PNG, or WebP image.');
+    } finally {
+      URL.revokeObjectURL(source);
+    }
   }
   return <><PageTitle title="Profile & settings" description="Manage your profile and FitVision account preferences." /><form onSubmit={submit} className="grid max-w-5xl gap-4 xl:grid-cols-2">
-  <section className={`${panel} p-5 sm:p-6`}><h2 className="font-display text-2xl font-semibold">Personal information</h2><div className="my-4 flex flex-wrap items-center gap-4">{draft.avatar && draft.avatar !== profile.avatar ? <img src={draft.avatar} className="size-16 rounded-full object-cover" alt="Selected profile picture" onError={event => { event.currentTarget.hidden = true; setNotice('Could not preview this image.'); }} /> : avatar}<label className="relative inline-flex min-h-11 cursor-pointer items-center rounded-lg border border-stroke bg-raised px-3 font-semibold text-accent focus-within:outline-2 focus-within:outline-accent">Choose profile picture<input type="file" accept="image/*" className="sr-only" aria-label="Choose profile picture" onChange={e => selectAvatar(e.target.files?.[0])} /></label></div><div className="grid gap-4"><label className="grid gap-2">Full name<input className={field} value={draft.name} onChange={e => setDraft({ ...draft, name: e.target.value })} required maxLength={60} /></label><label className="grid gap-2">Email address<input className={field} type="email" value={draft.email} onChange={e => setDraft({ ...draft, email: e.target.value })} required /></label></div></section>
+  <section className={`${panel} p-5 sm:p-6`}><h2 className="font-display text-2xl font-semibold">Personal information</h2><div className="my-4 flex flex-wrap items-center gap-4">{draft.avatar ? <img src={draft.avatar} className="size-16 rounded-full object-cover" alt="Selected profile picture" /> : avatar}<label className="relative inline-flex min-h-11 cursor-pointer items-center rounded-lg border border-stroke bg-raised px-3 font-semibold text-accent focus-within:outline-2 focus-within:outline-accent">Choose profile picture<input type="file" accept="image/*" className="sr-only" aria-label="Choose profile picture" onChange={e => { void selectAvatar(e.target.files?.[0]); e.currentTarget.value = ''; }} /></label><span className="text-sm text-muted">Saved in this browser only</span></div><div className="grid gap-4"><label className="grid gap-2">Full name<input className={field} value={draft.name} onChange={e => setDraft({ ...draft, name: e.target.value })} required maxLength={60} /></label><label className="grid gap-2">Email address<input className={field} type="email" value={draft.email} onChange={e => setDraft({ ...draft, email: e.target.value })} required /></label></div></section>
   <section className={`${panel} p-5 sm:p-6`}><h2 className="font-display text-2xl font-semibold">Fitness preferences</h2><label className="my-4 grid gap-2">Primary goal<select className={field} value={draft.goal} onChange={e => setDraft({ ...draft, goal: e.target.value })}>{['Improve exercise form', 'Build strength', 'Train consistently'].map(goal => <option key={goal}>{goal}</option>)}</select></label><h2 className="font-display text-2xl font-semibold">Notifications</h2>{([['reminders','Workout reminders'],['summaries','Weekly progress summaries']] as const).map(([key,label]) => <label key={key} className="flex min-h-11 items-center gap-3"><input type="checkbox" checked={draft[key]} className="size-4 accent-violet-500" onChange={e => setDraft({ ...draft, [key]: e.target.checked })} />{label}</label>)}</section>
-  <section className={`${panel} p-5 sm:p-6 xl:col-span-2`}><h2 className="font-display text-2xl font-semibold">Account & security</h2><p className="mt-1 mb-3 text-muted">{demo ? 'You are exploring sample data without an account.' : 'Sign-in is connected. Profile edits, password changes, and notifications are not saved yet.'}</p><div className="flex flex-wrap gap-2"><button ref={securityButton} type="button" aria-haspopup="dialog" className="inline-flex min-h-11 items-center gap-2 rounded-lg border border-stroke bg-raised px-4 font-semibold text-accent" onClick={() => setSecurity(true)}><Icon name="settings" size={16} /> Security settings</button><Button icon="logout" onClick={logout}>{demo ? 'Return to sign in' : 'Sign out'}</Button></div></section>
-  <div className="flex flex-wrap items-center gap-3 xl:col-span-2"><Button type="submit" variant="primary" icon="check">Save preview changes</Button><p role="status" className="text-accent">{notice}</p></div>
+  <section className={`${panel} p-5 sm:p-6 xl:col-span-2`}><h2 className="font-display text-2xl font-semibold">Account & security</h2><p className="mt-1 mb-3 text-muted">{demo ? 'You are exploring sample data without an account.' : 'Profile changes are saved in this browser. Password and account security settings are not available yet.'}</p><div className="flex flex-wrap gap-2"><button ref={securityButton} type="button" aria-haspopup="dialog" className="inline-flex min-h-11 items-center gap-2 rounded-lg border border-stroke bg-raised px-4 font-semibold text-accent" onClick={() => setSecurity(true)}><Icon name="settings" size={16} /> Security settings</button><Button icon="logout" onClick={logout}>{demo ? 'Return to sign in' : 'Sign out'}</Button></div></section>
+  <div className="flex flex-wrap items-center gap-3 xl:col-span-2"><Button type="submit" variant="primary" icon="check">Save changes</Button><p role="status" className="text-accent">{notice}</p></div>
   </form>{security && <Dialog title="Security settings" close={() => { setSecurity(false); requestAnimationFrame(() => securityButton.current?.focus()); }}><p className="text-muted">{demo ? 'This preview has no signed-in account.' : 'Your session is managed securely by FitVision. Password changes, Google linking, and active-session management are not available in the UI yet.'}</p></Dialog>}</>;
 }
 

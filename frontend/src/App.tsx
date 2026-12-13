@@ -8,6 +8,33 @@ import { api, type AnalysisRecord, type AuthUser, type DashboardRecord, type Wor
 type Page = 'dashboard' | 'library' | 'details' | 'analysis' | 'progress' | 'coach' | 'plan' | 'history' | 'report' | 'settings' | 'auth';
 type Theme = 'light' | 'dark';
 const THEME_STORAGE_KEY = 'fitvision-theme';
+const PROFILE_STORAGE_PREFIX = 'fitvision-profile-v2:';
+const LEGACY_PROFILE_STORAGE_KEY = 'fitvision-profile-v1';
+
+function profileStorageKey(email?: string) {
+  return `${PROFILE_STORAGE_PREFIX}${email?.trim().toLowerCase() || 'demo'}`;
+}
+
+function savedProfile(email?: string, displayName?: string): Profile {
+  const fallback: Profile = { name: displayName || 'Alex Morgan', email: email || 'alex@example.com', goal: 'Improve exercise form', reminders: true, summaries: true, avatar: '' };
+  try {
+    let stored = localStorage.getItem(profileStorageKey(email));
+    if (!stored) {
+      const legacy = localStorage.getItem(LEGACY_PROFILE_STORAGE_KEY);
+      const legacyProfile = legacy ? JSON.parse(legacy) as Partial<Profile> : null;
+      const sameAccount = legacyProfile?.email?.trim().toLowerCase() === fallback.email.toLowerCase();
+      if (sameAccount && legacy) {
+        stored = legacy;
+        localStorage.setItem(profileStorageKey(email), legacy);
+      }
+    }
+    if (!stored) return fallback;
+    const value = JSON.parse(stored) as Partial<Profile>;
+    return { ...fallback, ...value, name: typeof value.name === 'string' ? value.name : fallback.name, email: email || (typeof value.email === 'string' ? value.email : fallback.email), avatar: typeof value.avatar === 'string' ? value.avatar : '' };
+  } catch {
+    return fallback;
+  }
+}
 
 function savedTheme(): Theme {
   try {
@@ -249,7 +276,7 @@ export default function App() {
   const [autoPlayReportAudio, setAutoPlayReportAudio] = useState(false);
   const [report, setReport] = useState<Session>(samples[0]);
   const [range, setRange] = useState(7);
-  const [profile, setProfile] = useState<Profile>({ name: 'Alex Morgan', email: 'alex@example.com', goal: 'Improve exercise form', reminders: true, summaries: true, avatar: '' });
+  const [profile, setProfile] = useState<Profile>(() => savedProfile());
   const [messages, setMessages] = useState<Message[]>([]);
   const [coachTimes, setCoachTimes] = useState(true);
   const [historyExercise, setHistoryExercise] = useState('All exercises');
@@ -278,7 +305,7 @@ export default function App() {
         const user = await api.currentUser();
         if (!active) return;
         setCurrentUser(user);
-        setProfile(profile => ({ ...profile, name: user.display_name, email: user.email }));
+        setProfile(savedProfile(user.email, user.display_name));
         setSessions([]);
         setAccountDataLoading(true);
         setDemoMode(false);
@@ -420,7 +447,7 @@ export default function App() {
   }
   function handleAuthenticated(user: AuthUser) {
     setCurrentUser(user);
-    setProfile(profile => ({ ...profile, name: user.display_name, email: user.email }));
+    setProfile(savedProfile(user.email, user.display_name));
     setAuthError('');
     setSessions([]);
     setAccountDataLoading(true);
@@ -434,6 +461,7 @@ export default function App() {
   }
   function enterDemo() {
     setCurrentUser(null);
+    setProfile(savedProfile());
     setAuthError('');
     setDemoMode(true);
     setSessions(samples);
@@ -481,9 +509,20 @@ export default function App() {
       finish(exercise, analysis);
     }
   }
-  async function askAssistant(question: string) {
-    const result = await api.askAssistant(question);
+  async function askAssistant(question: string, history: Message[]) {
+    const result = await api.askAssistant(question, history.map(message => ({ role: message.role === 'coach' ? 'assistant' : 'user', text: message.text })));
     return result.answer;
+  }
+  function saveProfile(next: Profile) {
+    const saved = { ...next, email: currentUser?.email ?? next.email };
+    setProfile(saved);
+    try {
+      localStorage.setItem(profileStorageKey(currentUser?.email), JSON.stringify(saved));
+      return true;
+    } catch {
+      // Keep the updated profile available for this session if browser storage is full or disabled.
+      return false;
+    }
   }
   const initials = profile.name.trim().split(/\s+/).slice(0, 2).map(part => part[0]?.toUpperCase()).join('') || 'A';
   const avatar = (size = 'size-9') => <span className={`${size} relative grid shrink-0 place-items-center overflow-hidden rounded-full border border-[#b183f0]/45 bg-gradient-to-br from-[#7747b1] to-[#402064] text-xs font-bold text-white`}><span aria-hidden="true">{initials}</span>{profile.avatar && <img key={profile.avatar} src={profile.avatar} alt="" className="absolute inset-0 h-full w-full object-cover" onError={e => { e.currentTarget.hidden = true; }} />}</span>;
@@ -532,7 +571,7 @@ export default function App() {
       {page === 'progress' && <Progress sessions={sessions} initial={progressExercise} open={viewReport} demo={demoMode} />}
       {page === 'coach' && <Coach sessions={sessions} messages={messages} setMessages={setMessages} times={coachTimes} setTimes={setCoachTimes} onAsk={demoMode ? undefined : askAssistant} demo={demoMode} />}
       {page === 'plan' && <Plan />}
-      {page === 'settings' && <Settings profile={profile} save={setProfile} logout={() => void signOut()} avatar={avatar('size-16')} demo={demoMode} />}
+      {page === 'settings' && <Settings profile={profile} save={saveProfile} logout={() => void signOut()} avatar={avatar('size-16')} demo={demoMode} />}
     </main>
   </div>;
 }
