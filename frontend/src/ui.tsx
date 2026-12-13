@@ -80,7 +80,7 @@ export function ExerciseArt({ index }: { index: number }) {
   if (!failed) return <div aria-hidden="true" className={`relative grid h-full w-full ${source.frames.length === 1 ? 'grid-cols-1' : 'grid-cols-2'} overflow-hidden bg-gradient-to-br from-[#12111b] via-[#17121f] to-[#100e18]`}>
     <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_50%_60%,#8f45db38,transparent_68%)]" />
     {source.frames.map((frame, frameIndex) => <div key={frame} className={`relative min-w-0 overflow-hidden ${frameIndex > 0 ? 'border-l border-white/10' : ''}`}>
-      <img loading="lazy" src={`${exerciseArtRoot}/${source.id}/${frame}.webp`} alt="" className="h-full w-full object-contain hue-rotate-[38deg] saturate-[1.12]" onError={() => setFailed(true)} />
+           <img loading="lazy" src={source.id === 'overhead-triceps-extension' ? `/triceps-${frame === 'start' ? 'start' : 'finish'}-styled.png` : `${exerciseArtRoot}/${source.id}/${frame}.webp`} alt="" className={`h-full w-full object-contain ${source.id === 'overhead-triceps-extension' ? '' : 'hue-rotate-[38deg] saturate-[1.12]'}`} onError={() => setFailed(true)} />
       <span className="absolute bottom-2 left-1/2 -translate-x-1/2 rounded-full border border-white/10 bg-black/55 px-2 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-white/80">{source.frames.length === 1 ? 'Form guide' : frameIndex === 0 ? 'Start' : 'Finish'}</span>
     </div>)}
   </div>;
