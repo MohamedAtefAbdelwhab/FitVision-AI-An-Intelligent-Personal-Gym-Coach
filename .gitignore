@@ -13,3 +13,7 @@ __pycache__/
 *.py[cod]
 /backend/tmp/
 *.sqlite3
+
+# Personal local study notes (kept on this machine only)
+/PERSONAL_PROBLEM_AND_SOLUTION.md
+/PERSONAL_ARCHITECTURE.md
