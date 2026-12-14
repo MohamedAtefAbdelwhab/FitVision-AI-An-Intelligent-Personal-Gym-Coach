@@ -23,13 +23,15 @@ class ShoulderPressAdapter(BaseAdapter):
 
         from app.cv import runner
 
-        coach = FormCoach(view=options["view"], arm=options["arm"], show_window=runner.live)
+        # ``live`` selects webcam timing/input; ``show`` independently enables
+        # streaming of annotated webcam or uploaded-video frames.
+        coach = FormCoach(view=options["view"], arm=options["arm"], show_window=runner.show is not None)
         _, source_value = runner.input_source(video_path, live_mode=runner.live)
-        if runner.live:
-            with runner.headless({}):
+        with runner.headless({}):
+            if runner.live:
                 report = coach.run(source_value, live=True)
-        else:
-            report = coach.run(source_value)
+            else:
+                report = coach.run(source_value)
         for rep in report["reps"]:
             rep["comments"] = [c["cue"] for c in rep["checks"] if not c["passed"]]
         keys = ("arm", "verdict", "set_drift", "below_threshold", "note")

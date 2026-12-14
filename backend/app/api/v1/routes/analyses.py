@@ -14,8 +14,9 @@ from pydantic import BaseModel, Field
 from app.api.dependencies import get_current_user, require_csrf_token
 from app.api.v1.routes.exercises import EXERCISE_BY_KEY
 from app.cv.contracts import MistakeResult, RepResult
-from app.core.config import settings
+from app.core.config import BACKEND_ROOT, settings
 from app.models import User
+from app.services.live_uploads import cleanup_expired_uploads, register_upload
 
 router = APIRouter()
 CHUNK_SIZE = 1024 * 1024
@@ -54,6 +55,7 @@ class AnalysisListResponse(BaseModel):
 class LiveUploadResponse(BaseModel):
     uploaded: Literal[True] = True
     size_bytes: int
+    upload_id: str
 
 
 class AnalysisService(Protocol):
@@ -111,6 +113,8 @@ async def _copy_upload(video: UploadFile) -> Path:
 
     max_bytes = max(1, int(settings.max_upload_mb)) * 1024 * 1024
     upload_dir = Path(settings.upload_temp_dir)
+    if not upload_dir.is_absolute():
+        upload_dir = BACKEND_ROOT / upload_dir
     upload_dir.mkdir(parents=True, exist_ok=True)
     target = upload_dir / f"{uuid4().hex}{suffix}"
     size = 0
@@ -137,15 +141,18 @@ async def confirm_live_upload(
     video: UploadFile = File(...),
     user: User = Depends(get_current_user),
 ) -> LiveUploadResponse:
-    """Receive the complete video before the browser starts frame-by-frame live analysis."""
-    del user  # Authentication is required; this endpoint does not create an analysis record.
+    """Keep a user-bound upload temporarily for server-side live video analysis."""
     video_path: Path | None = None
+    registered = False
     try:
+        cleanup_expired_uploads()
         video_path = await _copy_upload(video)
         size_bytes = video_path.stat().st_size
-        return LiveUploadResponse(size_bytes=size_bytes)
+        upload_id = register_upload(video_path, str(user.id))
+        registered = True
+        return LiveUploadResponse(size_bytes=size_bytes, upload_id=upload_id)
     finally:
-        if video_path is not None:
+        if video_path is not None and not registered:
             video_path.unlink(missing_ok=True)
         await video.close()
 

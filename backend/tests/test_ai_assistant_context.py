@@ -23,7 +23,7 @@ class FakeAssistantService:
     def __init__(self):
         self.context = None
 
-    def answer(self, question, context):
+    def answer(self, question, context, history=None):
         self.context = context
         return AssistantReply(answer="ركز على ثبات الحركة.")
 

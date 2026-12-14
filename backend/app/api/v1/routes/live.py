@@ -1,7 +1,7 @@
-"""Purpose: WebSocket for live webcam analysis.
+"""Purpose: WebSocket for webcam coaching or server-side uploaded-video analysis.
 
-Connect to /live/{exercise_key}?view=..&arm=..  Send JPEG frames as binary messages and the
-text "stop" to finish. Receive annotated JPEG frames, then one JSON result. Only the result is kept.
+Webcam sessions send JPEG frames. Uploaded-video sessions pass an opaque upload_id;
+both stream annotated JPEG frames and then the persisted result.
 """
 import asyncio
 import json
@@ -13,6 +13,7 @@ from app.api.dependencies import get_current_websocket_user
 from app.cv.live_session import LiveSession
 from app.models import User
 from app.services.analysis_store import PostgresAnalysisStore
+from app.services.live_uploads import UploadClaim, claim_upload, cleanup_expired_uploads
 
 router = APIRouter()
 MAX_SECONDS = 600
@@ -27,14 +28,37 @@ def get_live_store() -> PostgresAnalysisStore:
 async def live_analysis(websocket: WebSocket, exercise_key: str,
                         user: User = Depends(get_current_websocket_user),
                         store: PostgresAnalysisStore = Depends(get_live_store)) -> None:
+    claim: UploadClaim | None = None
     try:
-        session = LiveSession(exercise_key, dict(websocket.query_params))
+        options = dict(websocket.query_params)
+        upload_id = options.pop("upload_id", None)
+        if upload_id:
+            cleanup_expired_uploads()
+            claim = claim_upload(upload_id, str(user.id))
+        session = LiveSession(exercise_key, options, video_path=claim.video_path if claim else None)
     except ValueError as exc:
+        if claim is not None:
+            claim.close()
         raise WebSocketException(code=1008, reason=str(exc)[:100]) from exc
+    except OSError as exc:
+        if claim is not None:
+            claim.close()
+        raise WebSocketException(code=1011, reason="Could not start the analysis worker.") from exc
     await websocket.accept()
 
     async def forward_frames() -> None:
         started = time.monotonic()
+        if session.video_path is not None:
+            while time.monotonic() - started < MAX_SECONDS:
+                message = await websocket.receive()
+                if message["type"] == "websocket.disconnect":
+                    raise WebSocketDisconnect()
+                if message.get("text") == "stop":
+                    await asyncio.to_thread(session.stop)
+                    return
+            await asyncio.to_thread(session.stop)
+            return
+
         while time.monotonic() - started < MAX_SECONDS:
             message = await websocket.receive()
             if message["type"] == "websocket.disconnect":
@@ -76,3 +100,5 @@ async def live_analysis(websocket: WebSocket, exercise_key: str,
         incoming.cancel()
         session.close()  # kills the child, which also releases a waiting reader thread
         outgoing.cancel()
+        if claim is not None:
+            claim.close()

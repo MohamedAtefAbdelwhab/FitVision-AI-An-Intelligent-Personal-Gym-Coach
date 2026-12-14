@@ -19,6 +19,7 @@ function LiveCamera({ exercise, options, complete, upload }: { exercise: Exercis
   const [error, setError] = useState('');
   const [uploadProgress, setUploadProgress] = useState(0);
   const [uploadedFile, setUploadedFile] = useState<File | null>(null);
+  const [uploadId, setUploadId] = useState('');
   const [uploading, setUploading] = useState(false);
   const [uploadAttempt, setUploadAttempt] = useState(0);
   const [cameraDevices, setCameraDevices] = useState<MediaDeviceInfo[]>([]);
@@ -29,11 +30,9 @@ function LiveCamera({ exercise, options, complete, upload }: { exercise: Exercis
   const stream = useRef<MediaStream | null>(null);
   const interval = useRef<number | null>(null);
   const frameBusy = useRef(false);
-  const videoFrameCallback = useRef<number | null>(null);
-  const resumeUploadedVideo = useRef<(() => void) | null>(null);
-  const stopVideoPlayback = useRef(false);
   const frameUrlRef = useRef('');
   const uploadUrl = useRef('');
+  const completed = useRef(false);
 
   useEffect(() => {
     if (!video.current || !media) return;
@@ -54,9 +53,9 @@ function LiveCamera({ exercise, options, complete, upload }: { exercise: Exercis
   useEffect(() => {
     if (!upload) { setUploading(false); return; }
     let mounted = true;
-    setUploading(true); setUploadProgress(0); setError('');
+    setUploading(true); setUploadProgress(0); setUploadedFile(null); setUploadId(''); setError('');
     void api.uploadLiveVideo(upload, value => { if (mounted) setUploadProgress(value); })
-      .then(() => { if (mounted) { setUploadedFile(upload); setStatus('Video fully uploaded. Start when you are ready for second-by-second feedback.'); } })
+      .then(id => { if (mounted) { setUploadedFile(upload); setUploadId(id); setStatus('Video uploaded. Start analysis to see the annotated video and live results.'); } })
       .catch(cause => { if (mounted) setError(cause instanceof Error ? cause.message : 'Could not upload the video.'); })
       .finally(() => { if (mounted) setUploading(false); });
     return () => { mounted = false; };
@@ -79,10 +78,6 @@ function LiveCamera({ exercise, options, complete, upload }: { exercise: Exercis
   }, [upload]);
   useEffect(() => () => {
     if (interval.current !== null) window.clearInterval(interval.current);
-    if (videoFrameCallback.current !== null && video.current) {
-      const source = video.current as HTMLVideoElement & { cancelVideoFrameCallback?: (handle: number) => void };
-      source.cancelVideoFrameCallback?.(videoFrameCallback.current);
-    }
     socket.current?.close();
     stream.current?.getTracks().forEach(track => track.stop());
     if (frameUrlRef.current) URL.revokeObjectURL(frameUrlRef.current);
@@ -141,149 +136,65 @@ function LiveCamera({ exercise, options, complete, upload }: { exercise: Exercis
   }
 
   async function startUploadedVideo() {
-    const source = video.current;
-    if (!upload || !source || uploadedFile !== upload || uploading) return;
-    setError(''); setStatus('Preparing video from the beginning…'); setCvWaitSeconds(0); setConnecting(true);
-    const startPlayback = (ws: WebSocket) => {
-      setConnecting(false); setActive(true);
-      setStatus('CV is ready. Processing every video frame; playback may pause while it catches up.');
-      const frameVideo = source as HTMLVideoElement & {
-        requestVideoFrameCallback?: (callback: (now: number, metadata: unknown) => void) => number;
-        cancelVideoFrameCallback?: (handle: number) => void;
-      };
-      const sendCurrentFrame = () => {
-        const target = canvas.current;
-        if (!target || ws.readyState !== WebSocket.OPEN || frameBusy.current || source.ended || source.videoWidth === 0) return;
-        source.pause();
-        frameBusy.current = true;
-        const width = Math.min(640, source.videoWidth);
-        target.width = width; target.height = Math.round(width * source.videoHeight / source.videoWidth);
-        target.getContext('2d')?.drawImage(source, 0, 0, target.width, target.height);
-        target.toBlob(blob => {
-          if (!blob || blob.size > 900_000 || ws.readyState !== WebSocket.OPEN) {
-            frameBusy.current = false;
-            stopVideoPlayback.current = true;
-            setActive(false);
-            setError('A video frame could not be sent completely. Try a lower-resolution video.');
-            ws.close();
-            return;
-          }
-          void blob.arrayBuffer().then(bytes => {
-            if (ws.readyState === WebSocket.OPEN) ws.send(bytes);
-            else { frameBusy.current = false; stopVideoPlayback.current = true; }
-          }).catch(() => {
-            frameBusy.current = false;
-            stopVideoPlayback.current = true;
-            setError('A video frame could not be sent. Please retry the analysis.');
-            ws.close();
-          });
-        }, 'image/jpeg', 0.72);
-      };
-      const scheduleNextFrame = () => {
-        if (stopVideoPlayback.current || source.ended || ws.readyState !== WebSocket.OPEN) return;
-        if (frameVideo.requestVideoFrameCallback) {
-          videoFrameCallback.current = frameVideo.requestVideoFrameCallback(() => {
-            videoFrameCallback.current = null;
-            sendCurrentFrame();
-          });
-          return;
-        }
-        const previousTime = source.currentTime;
-        const waitForVideoFrame = () => {
-          if (stopVideoPlayback.current || source.ended || ws.readyState !== WebSocket.OPEN) {
-            interval.current = null;
-            return;
-          }
-          if (source.currentTime > previousTime + 0.0001) {
-            interval.current = null;
-            sendCurrentFrame();
-            return;
-          }
-          interval.current = window.setTimeout(waitForVideoFrame, 16);
-        };
-        interval.current = window.setTimeout(waitForVideoFrame, 16);
-      };
-      const resume = () => {
-        if (stopVideoPlayback.current || source.ended || ws.readyState !== WebSocket.OPEN) return;
-        void source.play().then(scheduleNextFrame).catch(() => {
-          stopVideoPlayback.current = true;
-          setError('Could not continue video playback during analysis.');
-          ws.close();
-        });
-      };
-      resumeUploadedVideo.current = resume;
-      source.onended = () => {
-        stopVideoPlayback.current = true;
-        resumeUploadedVideo.current = null;
-        if (videoFrameCallback.current !== null) {
-          frameVideo.cancelVideoFrameCallback?.(videoFrameCallback.current);
-          videoFrameCallback.current = null;
-        }
-        if (interval.current !== null) { window.clearInterval(interval.current); interval.current = null; }
-        if (ws.readyState === WebSocket.OPEN) { setActive(false); setFinishing(true); setStatus('Video finished. Waiting for the remaining CV analysis…'); ws.send('stop'); }
-      };
-      void source.play().then(scheduleNextFrame).catch(() => { setError('Could not start video playback.'); ws.close(); });
-    };
+    if (!upload || uploadedFile !== upload || !uploadId || uploading) return;
+    setError(''); setStatus('Starting MediaPipe and loading the exercise model…');
+    setCvWaitSeconds(0); setConnecting(true); setFinishing(false); completed.current = false;
     try {
-      stopVideoPlayback.current = false;
-      frameBusy.current = false;
-      source.pause();
-      if (source.currentTime > 0) {
-        await new Promise<void>((resolve, reject) => {
-          const timeout = window.setTimeout(() => reject(new Error('Could not seek to the beginning of the video.')), 5000);
-          source.addEventListener('seeked', () => { window.clearTimeout(timeout); resolve(); }, { once: true });
-          source.currentTime = 0;
-        });
-      } else source.currentTime = 0;
-      setStatus('Starting MediaPipe and loading the exercise model…');
-      const ws = new WebSocket(liveSocketUrl(exercise.key, options));
+      const ws = new WebSocket(liveSocketUrl(exercise.key, { ...options, upload_id: uploadId }));
       socket.current = ws; ws.binaryType = 'blob';
       ws.onopen = () => { setCvWaitSeconds(0); setStatus('Waiting for the CV model to finish loading…'); };
       ws.onmessage = event => {
         if (typeof event.data === 'string') {
           const payload = JSON.parse(event.data) as LiveResult & { type?: string; error_code?: string; message?: string };
-          if (payload.type === 'ready') { startPlayback(ws); return; }
-          if (payload.error_code) { setError(payload.message || `Video analysis ended (${payload.error_code}).`); setConnecting(false); setActive(false); setFinishing(false); return; }
-          const record: AnalysisRecord = { ...payload, status: 'completed', created_at: payload.created_at || new Date().toISOString(), repetitions: payload.repetitions || [], mistakes: payload.mistakes || [], exercise_details: payload.exercise_details || {} };
+          if (payload.type === 'ready') {
+            setConnecting(false); setActive(true);
+            setStatus('Analyzing the uploaded video and streaming annotated frames…');
+            return;
+          }
+          if (payload.error_code) {
+            completed.current = true;
+            setError(payload.message || `Video analysis ended (${payload.error_code}).`);
+            setConnecting(false); setActive(false); setFinishing(false);
+            return;
+          }
+          completed.current = true;
+          const record: AnalysisRecord = {
+            ...payload, status: 'completed', created_at: payload.created_at || new Date().toISOString(),
+            repetitions: payload.repetitions || [], mistakes: payload.mistakes || [],
+            exercise_details: payload.exercise_details || {},
+          };
           setStatus('Video analysis complete. Opening your results…'); complete(exercise, record); return;
         }
         const nextUrl = URL.createObjectURL(event.data as Blob);
         if (frameUrlRef.current) URL.revokeObjectURL(frameUrlRef.current);
         frameUrlRef.current = nextUrl; setFrameUrl(nextUrl);
-        frameBusy.current = false;
-        resumeUploadedVideo.current?.();
       };
-      ws.onerror = () => { stopVideoPlayback.current = true; source.pause(); setConnecting(false); setError('Could not connect to live video analysis. Check that the backend and sign-in service are ready.'); };
+      ws.onerror = () => {
+        setConnecting(false);
+        setError('Could not connect to live video analysis. Check that the backend and sign-in service are ready.');
+      };
       ws.onclose = () => {
-        stopVideoPlayback.current = true; source.pause(); source.onended = null; resumeUploadedVideo.current = null;
-        if (videoFrameCallback.current !== null) {
-          const frameVideo = source as HTMLVideoElement & { cancelVideoFrameCallback?: (handle: number) => void };
-          frameVideo.cancelVideoFrameCallback?.(videoFrameCallback.current);
-          videoFrameCallback.current = null;
-        }
-        if (interval.current !== null) { window.clearInterval(interval.current); interval.current = null; }
         setConnecting(false); setActive(false); setFinishing(false);
+        if (!completed.current) {
+          setError('The live video analysis connection closed before results were saved. Choose the video again to retry.');
+        }
       };
-    } catch (cause) { setConnecting(false); setError(cause instanceof Error ? cause.message : 'Could not prepare the video.'); }
+    } catch (cause) {
+      setConnecting(false);
+      setError(cause instanceof Error ? cause.message : 'Could not prepare the video.');
+    }
   }
   function finishSet() {
     const ws = socket.current;
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
     if (interval.current !== null) { window.clearInterval(interval.current); interval.current = null; }
-    if (upload) {
-      stopVideoPlayback.current = true; video.current?.pause(); resumeUploadedVideo.current = null;
-      if (videoFrameCallback.current !== null && video.current) {
-        const source = video.current as HTMLVideoElement & { cancelVideoFrameCallback?: (handle: number) => void };
-        source.cancelVideoFrameCallback?.(videoFrameCallback.current);
-        videoFrameCallback.current = null;
-      }
-    }
+    if (upload) video.current?.pause();
     setActive(false); setFinishing(true); setStatus('Finishing the set and calculating your final scores…'); ws.send('stop');
   }
 
   return <section className={`${panel} mt-4 p-4 sm:p-5`}>
     <div className="flex flex-wrap items-center justify-between gap-3"><div><h3 className="font-display text-xl font-semibold">{upload ? 'Live video analysis' : 'Live camera coaching'}</h3><p className="mt-1 text-sm text-muted">Python analyzes frames and returns the annotated view with live form feedback.</p></div>
-      {!active && !finishing && (upload ? <Button variant="primary" icon={connecting ? 'activity' : uploading ? 'upload' : 'scan'} disabled={connecting || uploadedFile !== upload || uploading} onClick={() => void startUploadedVideo()}>{connecting ? 'Connecting…' : uploading ? uploadProgress < 0 ? 'Connecting securely…' : `Uploading video… ${uploadProgress}%` : uploadedFile === upload ? 'Analyze video live' : 'Upload video to continue'}</Button> : <Button variant="primary" icon="video" onClick={() => void start()}>Start live session</Button>)}
+      {!active && !finishing && (upload ? <Button variant="primary" icon={connecting ? 'activity' : uploading ? 'upload' : 'scan'} disabled={connecting || uploadedFile !== upload || !uploadId || uploading} onClick={() => void startUploadedVideo()}>{connecting ? 'Connecting…' : uploading ? uploadProgress < 0 ? 'Connecting securely…' : `Uploading video… ${uploadProgress}%` : uploadedFile === upload && uploadId ? 'Analyze video live' : 'Upload video to continue'}</Button> : <Button variant="primary" icon="video" onClick={() => void start()}>Start live session</Button>)}
       {active && <Button variant="primary" icon="check" onClick={finishSet}>Finish set</Button>}{finishing && <Badge tone="orange">Finishing…</Badge>}
     </div>
     {!upload && !media && cameraDevices.length > 0 && <label className="mt-4 grid max-w-sm gap-1 text-sm">Camera index / device<select className={field} value={cameraId} onChange={event => setCameraId(event.target.value)}>{cameraDevices.map((device, index) => <option key={device.deviceId} value={device.deviceId}>{device.label || `Camera ${index}`}</option>)}</select></label>}

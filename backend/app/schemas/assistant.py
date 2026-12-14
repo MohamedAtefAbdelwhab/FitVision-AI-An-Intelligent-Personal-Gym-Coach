@@ -1,5 +1,22 @@
 """Purpose: define bounded user-history context and validated replies for the fitness assistant."""
+from typing import Literal
+
 from pydantic import BaseModel, Field, field_validator
+
+
+class AssistantTurn(BaseModel):
+    """One bounded message from the recent conversation sent by the client."""
+
+    role: Literal["user", "assistant"]
+    text: str = Field(min_length=1, max_length=2000)
+
+    @field_validator("text")
+    @classmethod
+    def turn_must_not_be_blank(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Conversation messages must not be blank")
+        return value
 
 
 class FitnessContextFact(BaseModel):

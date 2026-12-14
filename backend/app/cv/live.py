@@ -1,15 +1,11 @@
-"""Purpose: child process that runs one coach on webcam frames sent by the browser.
-
-stdin:  [4-byte length][JPEG] per frame; length 0 ends the set.
-stdout: [b"F" or b"R"][4-byte length][annotated JPEG or result JSON].
-K = CV model ready; F = annotated JPEG; R = final result. Frames stay in memory.
-"""
+"""Purpose: run one coach and stream annotated webcam or uploaded-video frames."""
 import json
 import os
 import struct
 import sys
 import tempfile
 import threading
+import time
 import traceback
 from pathlib import Path
 
@@ -18,6 +14,32 @@ import numpy as np
 
 from app.cv import runner
 from app.cv.registry import get_adapter
+
+
+class FrameStreamer:
+    """Downscale and stream every annotated frame, paced to file FPS if set."""
+
+    def __init__(self, send, fps: float = 0.0, max_width: int = 640) -> None:
+        self.send = send
+        self.frame_interval = 1.0 / fps if fps > 0 else 0.0
+        self.max_width = max_width
+        self.next_frame_at = 0.0
+
+    def __call__(self, _window, image) -> None:
+        if self.frame_interval:
+            now = time.monotonic()
+            if not self.next_frame_at:
+                self.next_frame_at = now
+            elif now < self.next_frame_at:
+                time.sleep(self.next_frame_at - now)
+            self.next_frame_at = max(self.next_frame_at, time.monotonic()) + self.frame_interval
+
+        height, width = image.shape[:2]
+        if width > self.max_width:
+            image = cv2.resize(image, (self.max_width, round(height * self.max_width / width)))
+        ok, encoded = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 72])
+        if ok:
+            self.send(b"F", encoded.tobytes())
 
 
 class PipeCapture:
@@ -66,6 +88,7 @@ class PipeCapture:
 
 def main() -> None:
     key, options = sys.argv[1], json.loads(sys.argv[2])
+    video_path = Path(sys.argv[4]) if len(sys.argv) > 3 and sys.argv[3] == "--video" else None
     out = os.fdopen(os.dup(1), "wb")
     os.dup2(2, 1)  # the scripts print a lot; keep that out of the frame stream
 
@@ -74,10 +97,29 @@ def main() -> None:
         out.flush()
 
     try:
-        capture = PipeCapture(sys.stdin.buffer)
-        cv2.VideoCapture = lambda *args: capture
-        runner.live = True
-        runner.show = lambda window, image: send(b"F", cv2.imencode(".jpg", image)[1].tobytes())
+        runner.live = video_path is None
+        runner.stop_requested.clear()
+        fps = 30.0
+        if video_path is None:
+            capture = PipeCapture(sys.stdin.buffer)
+            cv2.VideoCapture = lambda *args: capture
+        else:
+            # Read metadata only; the exercise coach opens and reads the original
+            # file itself, preserving its native VIDEO-mode timestamps.
+            metadata_capture = cv2.VideoCapture(str(video_path))
+            if metadata_capture.isOpened():
+                reported_fps = float(metadata_capture.get(cv2.CAP_PROP_FPS))
+                if np.isfinite(reported_fps) and reported_fps > 0:
+                    fps = reported_fps
+            metadata_capture.release()
+
+            def read_control() -> None:
+                if sys.stdin.buffer.readline().strip() == b"stop":
+                    runner.stop_requested.set()
+
+            threading.Thread(target=read_control, daemon=True).start()
+
+        runner.show = FrameStreamer(send, fps if video_path is not None else 0.0)
         adapter = get_adapter(key)
         from mediapipe.tasks.python import vision
         original_create = vision.PoseLandmarker.create_from_options
@@ -93,8 +135,12 @@ def main() -> None:
 
         # Every exercise uses MediaPipe PoseLandmarker; signal only after its model loads.
         vision.PoseLandmarker.create_from_options = staticmethod(create_when_ready)
-        with tempfile.NamedTemporaryFile() as unused:  # some scripts want a path to exist
-            native = runner.json_safe(adapter.run_native(Path(unused.name), options))
+        if video_path is not None:
+            native = adapter.run_native(video_path, options)
+        else:
+            with tempfile.NamedTemporaryFile() as unused:  # some scripts require a path value
+                native = adapter.run_native(Path(unused.name), options)
+        native = runner.json_safe(native)
         payload = adapter.to_result(native, options).model_dump(mode="json")
     except BaseException as exc:
         traceback.print_exc()
