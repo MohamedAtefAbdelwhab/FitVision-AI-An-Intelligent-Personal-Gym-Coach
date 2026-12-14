@@ -2,7 +2,7 @@
 import json
 
 from app.integrations.gemini import GeminiClient
-from app.schemas.assistant import AssistantReply, FitnessContextFact
+from app.schemas.assistant import AssistantReply, AssistantTurn, FitnessContextFact
 
 
 class FitnessAssistantService:
@@ -11,17 +11,26 @@ class FitnessAssistantService:
     def __init__(self, gemini: GeminiClient | None = None) -> None:
         self._gemini = gemini or GeminiClient()
 
-    def answer(self, question: str, authorized_context: list[FitnessContextFact] | None = None) -> AssistantReply:
+    def answer(
+        self,
+        question: str,
+        authorized_context: list[FitnessContextFact] | None = None,
+        history: list[AssistantTurn] | None = None,
+    ) -> AssistantReply:
         """Answer general questions, with personal claims limited to the provided facts."""
         question = question.strip()
         if not question:
             raise ValueError("Question must not be empty")
         context = authorized_context or []
+        recent_turns = history or []
         prompt = f"""أنت مساعد لياقة بدنية. أجب بالمصري وباختصار ووضوح.
 يمكنك الإجابة عن أسئلة اللياقة العامة بمعلومات عامة، مع تجنب التشخيص الطبي.
 لو السؤال عن تاريخ المستخدم أو تقدمه، استخدم الحقائق الشخصية المرفقة فقط.
 ممنوع اختراع جلسات أو درجات أو أخطاء أو نسب تحسن. إذا لم تكفِ الحقائق، قل ذلك بوضوح.
 عند استخدام حقيقة شخصية، ضع معرفها في based_on. لا تخترع معرفات.
+
+الرسائل الأخيرة في المحادثة (للسياق فقط، ولا تعتبرها حقائق عن سجل التمرين):
+{json.dumps([turn.model_dump() for turn in recent_turns], ensure_ascii=False)}
 
 سؤال المستخدم:
 {question}
