@@ -10,6 +10,7 @@ import builtins
 import json
 import sys
 import traceback
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -19,9 +20,11 @@ from app.cv.base import json_safe
 from app.cv.registry import get_adapter
 
 
-# live.py turns this on: scripts then run in their webcam mode and their windows go to the browser.
+# These flags describe different concerns: ``live`` selects webcam behavior,
+# while ``show`` streams annotated frames for either a webcam or a video file.
 live = False
 show = None
+stop_requested = threading.Event()
 
 
 def video_answers(
@@ -58,8 +61,14 @@ def headless(answers: dict[str, str]):
     builtins.input = fake_input
     cv2.imshow = show or (lambda *args: None)
     cv2.destroyAllWindows = lambda: None
-    # waitKey(0) is only used by the end-of-video summary screens: press q there.
-    cv2.waitKey = lambda delay=0: ord("q") if delay == 0 else -1
+    def controlled_wait_key(delay=0):
+        # The WebSocket's "Finish set" request becomes a normal q key to every
+        # legacy coach, so its existing loop exits and returns partial results.
+        # Batch video runs have no keyboard input either; q closes coaches'
+        # paginated summary windows after their final report is captured.
+        return ord("q") if stop_requested.is_set() or delay <= 0 else -1
+
+    cv2.waitKey = controlled_wait_key
     try:
         yield
     finally:

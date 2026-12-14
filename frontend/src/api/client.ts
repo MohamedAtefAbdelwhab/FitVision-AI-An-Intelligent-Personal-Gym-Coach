@@ -126,10 +126,20 @@ export function liveSocketUrl(exerciseKey: string, options: Record<string, strin
   return url.toString();
 }
 
-async function uploadLiveVideo(file: File, onProgress: (percent: number) => void): Promise<void> {
+type LiveUploadState = {
+  promise: Promise<string>;
+  listeners: Set<(percent: number) => void>;
+  progress: { value: number };
+};
+
+// React StrictMode runs the upload effect twice in development. Share one request
+// for the same File so the server does not keep a second unused video copy.
+const liveUploads = new WeakMap<File, LiveUploadState>();
+
+async function sendLiveUpload(file: File, onProgress: (percent: number) => void): Promise<string> {
   const body = new FormData();
   body.set('video', file);
-  const send = (token: string) => new Promise<void>((resolve, reject) => {
+  const send = (token: string) => new Promise<string>((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', `${API_BASE}/analyses/live-upload`);
     xhr.withCredentials = true;
@@ -145,8 +155,17 @@ async function uploadLiveVideo(file: File, onProgress: (percent: number) => void
     xhr.onabort = () => reject(new Error('Video upload was canceled.'));
     xhr.onload = () => {
       if (xhr.status >= 200 && xhr.status < 300) {
+        let response: unknown;
+        try { response = JSON.parse(xhr.responseText); } catch { response = null; }
+        const uploadId = typeof response === 'object' && response !== null && 'upload_id' in response
+          ? response.upload_id
+          : undefined;
+        if (typeof uploadId !== 'string' || !uploadId) {
+          reject(new Error('The backend did not return an upload ID. Restart the backend and retry.'));
+          return;
+        }
         onProgress(100);
-        resolve();
+        resolve(uploadId);
         return;
       }
       let response: unknown = {};
@@ -159,14 +178,37 @@ async function uploadLiveVideo(file: File, onProgress: (percent: number) => void
 
   try {
     onProgress(-1);
-    await send(await fetchCsrfToken());
+    return await send(await fetchCsrfToken());
   } catch (cause) {
     const status = typeof cause === 'object' && cause !== null && 'status' in cause
       ? Number(cause.status)
       : 0;
     if (status !== 403) throw cause;
     onProgress(-1);
-    await send(await fetchCsrfToken());
+    return await send(await fetchCsrfToken());
+  }
+}
+
+async function uploadLiveVideo(file: File, onProgress: (percent: number) => void): Promise<string> {
+  let state = liveUploads.get(file);
+  if (!state) {
+    const listeners = new Set<(percent: number) => void>();
+    const progress = { value: -1 };
+    const promise = sendLiveUpload(file, percent => {
+      progress.value = percent;
+      listeners.forEach(listener => listener(percent));
+    });
+    state = { promise, listeners, progress };
+    liveUploads.set(file, state);
+    // Let a failed upload be retried with a fresh request.
+    promise.catch(() => { if (liveUploads.get(file) === state) liveUploads.delete(file); });
+  }
+  state.listeners.add(onProgress);
+  if (state.progress.value >= 0) onProgress(state.progress.value);
+  try {
+    return await state.promise;
+  } finally {
+    state.listeners.delete(onProgress);
   }
 }
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
