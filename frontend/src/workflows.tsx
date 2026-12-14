@@ -29,6 +29,8 @@ function LiveCamera({ exercise, options, complete, upload }: { exercise: Exercis
   const stream = useRef<MediaStream | null>(null);
   const interval = useRef<number | null>(null);
   const frameBusy = useRef(false);
+  const videoFrameCallback = useRef<number | null>(null);
+  const resumeUploadedVideo = useRef<(() => void) | null>(null);
   const stopVideoPlayback = useRef(false);
   const frameUrlRef = useRef('');
   const uploadUrl = useRef('');
@@ -77,6 +79,10 @@ function LiveCamera({ exercise, options, complete, upload }: { exercise: Exercis
   }, [upload]);
   useEffect(() => () => {
     if (interval.current !== null) window.clearInterval(interval.current);
+    if (videoFrameCallback.current !== null && video.current) {
+      const source = video.current as HTMLVideoElement & { cancelVideoFrameCallback?: (handle: number) => void };
+      source.cancelVideoFrameCallback?.(videoFrameCallback.current);
+    }
     socket.current?.close();
     stream.current?.getTracks().forEach(track => track.stop());
     if (frameUrlRef.current) URL.revokeObjectURL(frameUrlRef.current);
@@ -139,28 +145,84 @@ function LiveCamera({ exercise, options, complete, upload }: { exercise: Exercis
     if (!upload || !source || uploadedFile !== upload || uploading) return;
     setError(''); setStatus('Preparing video from the beginning…'); setCvWaitSeconds(0); setConnecting(true);
     const startPlayback = (ws: WebSocket) => {
-      setConnecting(false); setActive(true); setStatus('CV is ready. Playing the video from the beginning…');
+      setConnecting(false); setActive(true);
+      setStatus('CV is ready. Processing every video frame; playback may pause while it catches up.');
+      const frameVideo = source as HTMLVideoElement & {
+        requestVideoFrameCallback?: (callback: (now: number, metadata: unknown) => void) => number;
+        cancelVideoFrameCallback?: (handle: number) => void;
+      };
+      const sendCurrentFrame = () => {
+        const target = canvas.current;
+        if (!target || ws.readyState !== WebSocket.OPEN || frameBusy.current || source.ended || source.videoWidth === 0) return;
+        source.pause();
+        frameBusy.current = true;
+        const width = Math.min(640, source.videoWidth);
+        target.width = width; target.height = Math.round(width * source.videoHeight / source.videoWidth);
+        target.getContext('2d')?.drawImage(source, 0, 0, target.width, target.height);
+        target.toBlob(blob => {
+          if (!blob || blob.size > 900_000 || ws.readyState !== WebSocket.OPEN) {
+            frameBusy.current = false;
+            stopVideoPlayback.current = true;
+            setActive(false);
+            setError('A video frame could not be sent completely. Try a lower-resolution video.');
+            ws.close();
+            return;
+          }
+          void blob.arrayBuffer().then(bytes => {
+            if (ws.readyState === WebSocket.OPEN) ws.send(bytes);
+            else { frameBusy.current = false; stopVideoPlayback.current = true; }
+          }).catch(() => {
+            frameBusy.current = false;
+            stopVideoPlayback.current = true;
+            setError('A video frame could not be sent. Please retry the analysis.');
+            ws.close();
+          });
+        }, 'image/jpeg', 0.72);
+      };
+      const scheduleNextFrame = () => {
+        if (stopVideoPlayback.current || source.ended || ws.readyState !== WebSocket.OPEN) return;
+        if (frameVideo.requestVideoFrameCallback) {
+          videoFrameCallback.current = frameVideo.requestVideoFrameCallback(() => {
+            videoFrameCallback.current = null;
+            sendCurrentFrame();
+          });
+          return;
+        }
+        const previousTime = source.currentTime;
+        const waitForVideoFrame = () => {
+          if (stopVideoPlayback.current || source.ended || ws.readyState !== WebSocket.OPEN) {
+            interval.current = null;
+            return;
+          }
+          if (source.currentTime > previousTime + 0.0001) {
+            interval.current = null;
+            sendCurrentFrame();
+            return;
+          }
+          interval.current = window.setTimeout(waitForVideoFrame, 16);
+        };
+        interval.current = window.setTimeout(waitForVideoFrame, 16);
+      };
+      const resume = () => {
+        if (stopVideoPlayback.current || source.ended || ws.readyState !== WebSocket.OPEN) return;
+        void source.play().then(scheduleNextFrame).catch(() => {
+          stopVideoPlayback.current = true;
+          setError('Could not continue video playback during analysis.');
+          ws.close();
+        });
+      };
+      resumeUploadedVideo.current = resume;
       source.onended = () => {
         stopVideoPlayback.current = true;
+        resumeUploadedVideo.current = null;
+        if (videoFrameCallback.current !== null) {
+          frameVideo.cancelVideoFrameCallback?.(videoFrameCallback.current);
+          videoFrameCallback.current = null;
+        }
         if (interval.current !== null) { window.clearInterval(interval.current); interval.current = null; }
         if (ws.readyState === WebSocket.OPEN) { setActive(false); setFinishing(true); setStatus('Video finished. Waiting for the remaining CV analysis…'); ws.send('stop'); }
       };
-      void source.play().then(() => {
-        interval.current = window.setInterval(() => {
-          const target = canvas.current;
-          if (!target || !video.current || ws.readyState !== WebSocket.OPEN || frameBusy.current || source.ended || source.videoWidth === 0 || ws.bufferedAmount > 1_000_000) return;
-          frameBusy.current = true;
-          const width = Math.min(640, source.videoWidth);
-          target.width = width; target.height = Math.round(width * source.videoHeight / source.videoWidth);
-          target.getContext('2d')?.drawImage(source, 0, 0, target.width, target.height);
-          target.toBlob(blob => {
-            if (blob && blob.size <= 900_000 && ws.readyState === WebSocket.OPEN) {
-              void blob.arrayBuffer().then(bytes => { if (ws.readyState === WebSocket.OPEN) ws.send(bytes); else frameBusy.current = false; })
-                .catch(() => { frameBusy.current = false; });
-            } else frameBusy.current = false;
-          }, 'image/jpeg', 0.72);
-        }, 100);
-      }).catch(() => { setError('Could not start video playback.'); ws.close(); });
+      void source.play().then(scheduleNextFrame).catch(() => { setError('Could not start video playback.'); ws.close(); });
     };
     try {
       stopVideoPlayback.current = false;
@@ -189,16 +251,33 @@ function LiveCamera({ exercise, options, complete, upload }: { exercise: Exercis
         if (frameUrlRef.current) URL.revokeObjectURL(frameUrlRef.current);
         frameUrlRef.current = nextUrl; setFrameUrl(nextUrl);
         frameBusy.current = false;
+        resumeUploadedVideo.current?.();
       };
-      ws.onerror = () => { setConnecting(false); setError('Could not connect to live video analysis. Check that the backend and sign-in service are ready.'); };
-      ws.onclose = () => { source.onended = null; if (interval.current !== null) { window.clearInterval(interval.current); interval.current = null; } setConnecting(false); setActive(false); setFinishing(false); };
+      ws.onerror = () => { stopVideoPlayback.current = true; source.pause(); setConnecting(false); setError('Could not connect to live video analysis. Check that the backend and sign-in service are ready.'); };
+      ws.onclose = () => {
+        stopVideoPlayback.current = true; source.pause(); source.onended = null; resumeUploadedVideo.current = null;
+        if (videoFrameCallback.current !== null) {
+          const frameVideo = source as HTMLVideoElement & { cancelVideoFrameCallback?: (handle: number) => void };
+          frameVideo.cancelVideoFrameCallback?.(videoFrameCallback.current);
+          videoFrameCallback.current = null;
+        }
+        if (interval.current !== null) { window.clearInterval(interval.current); interval.current = null; }
+        setConnecting(false); setActive(false); setFinishing(false);
+      };
     } catch (cause) { setConnecting(false); setError(cause instanceof Error ? cause.message : 'Could not prepare the video.'); }
   }
   function finishSet() {
     const ws = socket.current;
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
     if (interval.current !== null) { window.clearInterval(interval.current); interval.current = null; }
-    if (upload) { stopVideoPlayback.current = true; video.current?.pause(); }
+    if (upload) {
+      stopVideoPlayback.current = true; video.current?.pause(); resumeUploadedVideo.current = null;
+      if (videoFrameCallback.current !== null && video.current) {
+        const source = video.current as HTMLVideoElement & { cancelVideoFrameCallback?: (handle: number) => void };
+        source.cancelVideoFrameCallback?.(videoFrameCallback.current);
+        videoFrameCallback.current = null;
+      }
+    }
     setActive(false); setFinishing(true); setStatus('Finishing the set and calculating your final scores…'); ws.send('stop');
   }
 
