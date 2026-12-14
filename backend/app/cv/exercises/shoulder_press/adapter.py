@@ -24,12 +24,14 @@ class ShoulderPressAdapter(BaseAdapter):
         from app.cv import runner
 
         coach = FormCoach(view=options["view"], arm=options["arm"], show_window=runner.live)
+        _, source_value = runner.input_source(video_path, live_mode=runner.live)
         if runner.live:
             with runner.headless({}):
-                report = coach.run("0", live=True)
+                report = coach.run(source_value, live=True)
         else:
-            report = coach.run(str(video_path))
+            report = coach.run(source_value)
         for rep in report["reps"]:
             rep["comments"] = [c["cue"] for c in rep["checks"] if not c["passed"]]
         keys = ("arm", "verdict", "set_drift", "below_threshold", "note")
         return {"reps": report["reps"], "details": {k: report[k] for k in keys}}
+

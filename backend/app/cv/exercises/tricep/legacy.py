@@ -580,22 +580,22 @@ def run():
                     elif frame_index > instant_comment_until:
                         instant_comment = ""
 
-                cv2.rectangle(frame, (0, 0), (frame.shape[1], 178), (12, 12, 12), -1)
+                cv2.rectangle(frame, (0, 0), (frame.shape[1], 112), (12, 12, 12), -1)
                 if pose_found:
-                    cv2.putText(frame, f"Camera: {CAMERA_VIEW} | Arm: {active_side or WORKING_SIDE}", (12, 26),
+                    cv2.putText(frame, f"Camera: {CAMERA_VIEW} | Arm: {active_side or WORKING_SIDE}", (12, 19),
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 255, 255), 1)
-                    cv2.putText(frame, f"Phase: {segmenter['phase']} | Reps: {len(rep_results)}", (12, 50),
+                    cv2.putText(frame, f"Phase: {segmenter['phase']} | Reps: {len(rep_results)}", (12, 38),
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.54, (255, 255, 255), 1)
                     status_color = (0, 220, 0) if latest_score is not None and latest_score >= ALERT_THRESHOLD else (0, 190, 255)
-                    draw_centered(frame, latest_status[:58], 96, 0.72, status_color, 2)
+                    draw_centered(frame, latest_status[:58], 60, 0.62, status_color, 2)
                     visible_comments = [instant_comment] if instant_comment else latest_comments[:2]
                     for idx, comment in enumerate(visible_comments[:2]):
                         text = ("FIX: " + comment)[:82] if instant_comment else comment[:82]
-                        draw_centered(frame, text, 128 + idx * 23, 0.43, (0, 0, 255), 2 if instant_comment else 1)
+                        draw_centered(frame, text, 82 + idx * 16, 0.38, (0, 0, 255), 2 if instant_comment else 1)
                 else:
                     cv2.putText(frame, f"Reps: {len(rep_results)}", (12, 50),
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.54, (255, 255, 255), 1)
-                    cv2.putText(frame, "Pose not detected. Step back and keep your upper body visible.", (12, 96),
+                    cv2.putText(frame, "Pose not detected. Step back and keep your upper body visible.", (12, 80),
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.58, (0, 190, 255), 2)
 
                 cv2.imshow(WINDOW_NAME, frame)
@@ -647,3 +647,4 @@ def run():
 
 if __name__ == "__main__":
     run()
+

@@ -11,7 +11,7 @@ class AbsSideBendAdapter(BaseAdapter):
 
     def run_native(self, video_path: Path, options: dict[str, str]) -> dict[str, Any]:
         from app.cv.exercises.abs_side_bend import legacy
-        from app.cv.runner import headless
+        from app.cv.runner import headless, video_answers
 
         captured: dict[str, Any] = {}
         original = legacy.make_summary_page
@@ -22,7 +22,10 @@ class AbsSideBendAdapter(BaseAdapter):
             return original(page, reps, average, below, reason)
 
         legacy.make_summary_page = capture
-        with headless({"Input source": "video", "Video file path": str(video_path),
-                       "Working side (your body's side)": options["working_side"]}):
+        answers = video_answers(video_path, options, {
+            "Working side (your body's side)": "working_side",
+        })
+        with headless(answers):
             legacy.main()
         return captured
+

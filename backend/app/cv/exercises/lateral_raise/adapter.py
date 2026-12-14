@@ -20,7 +20,7 @@ class LateralRaiseAdapter(BaseAdapter):
 
     def run_native(self, video_path: Path, options: dict[str, str]) -> dict[str, Any]:
         from app.cv.exercises.lateral_raise import legacy
-        from app.cv.runner import headless
+        from app.cv.runner import headless, video_answers
 
         captured: dict[str, Any] = {}
         original = legacy.print_session_summary
@@ -30,8 +30,10 @@ class LateralRaiseAdapter(BaseAdapter):
             return original(reps, incomplete)
 
         legacy.print_session_summary = capture
-        with headless({"Input source": "video", "Video file path": str(video_path),
-                       "Camera view": options["view"], "Raise style": options["style"],
-                       "Arm to score": options["arm"]}):
+        answers = video_answers(video_path, options, {
+            "Camera view": "view", "Raise style": "style", "Arm to score": "arm",
+        })
+        with headless(answers):
             legacy.main()
         return captured
+

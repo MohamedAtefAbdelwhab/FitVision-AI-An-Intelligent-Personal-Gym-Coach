@@ -13,12 +13,13 @@ class PushUpAdapter(BaseAdapter):
     option_choices = {"arm": ("auto", "left", "right")}  # the script supports side view only
 
     def run_native(self, video_path: Path, options: dict[str, str]) -> dict[str, Any]:
-        from app.cv.runner import headless
+        from app.cv.runner import headless, video_answers
 
         folder = Path(__file__).resolve().parent
         os.chdir(folder)  # legcy.py keeps its model file in the working directory
         stub_notebook_libraries()
-        with headless({"Input source": "video", "Video file path": str(video_path),
-                       "Arm to score": options["arm"]}):
+        answers = video_answers(video_path, options, {"Arm to score": "arm"})
+        with headless(answers):
             script = runpy.run_path(str(folder / "legacy.py"), run_name="__main__")
         return {"reps": script["rep_results"], "details": {}}
+

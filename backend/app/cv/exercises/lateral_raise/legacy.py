@@ -75,6 +75,19 @@ ALERT_THRESHOLD = 60.0
 COMMENT_BELOW_SCORE = 0.75
 PREP_WINDOW_SECONDS = 1.0
 
+# Robustness settings for tracking dropouts, noisy timing and unfinished reps.
+SMOOTH_GAP_RESET_SECONDS = 0.5   # forget smoothing history after a tracking gap
+SPEED_WINDOW_SECONDS = 0.10      # minimum time span used to estimate arm speed
+ABANDON_TIMEOUT_SECONDS = 2.0 * MAX_REP_DURATION  # discard a rep that never ends
+MIN_NOSE_FORWARD_M = 0.02        # smaller nose offsets cannot decide front vs back
+MIN_DIRECTION_SAMPLES = 3        # elevated frames needed to judge arm direction
+# A weighted average lets one serious fault hide behind many perfect rules (a
+# front raise still averaged ~88%). The final score is capped by the worst
+# critical rule: cap = 100 * (BASE + (1 - BASE) * worst_critical_rule_score).
+# Set CRITICAL_CAP_BASE = 1.0 to switch the cap off.
+CRITICAL_RULES = ("arm_direction", "torso_stability")
+CRITICAL_CAP_BASE = 0.45
+
 POSE_CONNECTIONS = [
     (7, 11), (8, 12), (11, 12), (11, 13), (13, 15),
     (12, 14), (14, 16), (11, 23), (12, 24), (23, 24),
@@ -187,6 +200,101 @@ def band_score(error, full_at, zero_at):
     return clip01((zero_at - error) / max(zero_at - full_at, 1e-8))
 
 
+def finite(value):
+    """Return True for a real, finite number (False for None, NaN, or inf)."""
+    try:
+        return bool(np.isfinite(value))
+    except TypeError:
+        return False
+
+
+def angle_between(vector_a, vector_b):
+    """Angle in degrees between two direction vectors; NaN if either is unusable."""
+    a = np.asarray(vector_a, dtype=np.float64)
+    b = np.asarray(vector_b, dtype=np.float64)
+    if a.shape != b.shape:
+        return float("nan")
+    denominator = float(np.linalg.norm(a) * np.linalg.norm(b))
+    if not np.isfinite(denominator) or denominator < 1e-10:
+        return float("nan")
+    cosine = np.clip(np.dot(a, b) / denominator, -1.0, 1.0)
+    return float(np.degrees(np.arccos(cosine)))
+
+
+def max_pairwise_angle(vectors, trim_fraction=0.05):
+    """Largest angle between any two direction vectors, in degrees.
+
+    This is the direction-aware version of "peak-to-peak": swinging 8 degrees
+    left and then 8 degrees right gives 16, whereas the unsigned angle from
+    vertical would wrongly read 0. The most extreme few percent of samples are
+    dropped first so one bad pose frame cannot dominate. NaN if fewer than two
+    usable vectors exist.
+    """
+    cleaned = []
+    for vector in vectors:
+        if vector is None:
+            continue
+        array = np.asarray(vector, dtype=np.float64)
+        if array.ndim != 1 or not np.all(np.isfinite(array)):
+            continue
+        norm = float(np.linalg.norm(array))
+        if norm > 1e-8:
+            cleaned.append(array / norm)
+    if len(cleaned) < 2:
+        return float("nan")
+    dims = [len(item) for item in cleaned]
+    common = max(set(dims), key=dims.count)
+    stack = np.array([item for item in cleaned if len(item) == common])
+    if len(stack) < 2:
+        return float("nan")
+    if len(stack) >= 20 and trim_fraction > 0.0:
+        centre = np.median(stack, axis=0)
+        centre_norm = float(np.linalg.norm(centre))
+        if centre_norm > 1e-8:
+            offsets = np.degrees(np.arccos(np.clip(stack @ (centre / centre_norm), -1.0, 1.0)))
+            keep = offsets <= np.percentile(offsets, 100.0 * (1.0 - trim_fraction))
+            if int(keep.sum()) >= 2:
+                stack = stack[keep]
+    lowest_cosine = float(np.clip((stack @ stack.T).min(), -1.0, 1.0))
+    return float(np.degrees(np.arccos(lowest_cosine)))
+
+
+def trunk_swing_by_mode(samples):
+    """Widest torso swing in a rep, comparing only vectors from the same mode."""
+    groups = {}
+    for sample in samples:
+        vector = sample.get("trunk_vec")
+        if vector is not None:
+            groups.setdefault(sample.get("trunk_mode"), []).append(vector)
+    swings = [max_pairwise_angle(vectors) for vectors in groups.values()]
+    swings = [value for value in swings if np.isfinite(value)]
+    return max(swings) if swings else float("nan")
+
+
+def peak_angular_speed(samples, active_sides, window_seconds=SPEED_WINDOW_SECONDS):
+    """Peak arm-raise speed in deg/s, measured over spans of at least ``window_seconds``.
+
+    Differencing consecutive frames turns tiny angle noise into huge speeds
+    whenever two frames arrive almost together (common with webcams), so each
+    speed here is taken across a minimum time span instead.
+    """
+    peak = float("nan")
+    for side in active_sides:
+        anchor = None
+        for sample in samples:
+            if anchor is None:
+                anchor = sample
+                continue
+            elapsed = sample["time_s"] - anchor["time_s"]
+            if elapsed < window_seconds:
+                continue
+            speed = abs(sample["arms"][side]["raise_delta_deg"]
+                        - anchor["arms"][side]["raise_delta_deg"]) / elapsed
+            peak = speed if not np.isfinite(peak) else max(peak, speed)
+            anchor = sample
+    return peak
+
+
 # ---------------------------------------------------------------------------
 # Pose features. MediaPipe Tasks stays inside this file; no local project
 # estimator/module is imported. Image coordinates are pixel-scaled for 2D.
@@ -204,13 +312,16 @@ def arm_frame_features(image_landmarks, width, height, world_landmarks=None):
         lambda index: point_xy(image_landmarks, index, width, height)
     )
 
+    def visible(index):
+        return visibility(image_landmarks, index) >= VISIBILITY_LIMIT
+
     arms = {}
     # Build a body-relative coordinate frame from the shoulder and hip centers.
     # This makes the arm-direction rule follow the user's body instead of the
     # camera image axes. It needs all four torso landmarks and world 3D points.
     body_lateral = body_forward = None
     torso_ids = [11, 12, 23, 24]
-    if use_world and min(visibility(image_landmarks, index) for index in torso_ids) >= VISIBILITY_LIMIT:
+    if use_world and all(visible(index) for index in torso_ids):
         left_shoulder, right_shoulder, left_hip, right_hip = (
             point_xyz(world_landmarks, index) for index in torso_ids
         )
@@ -228,14 +339,20 @@ def arm_frame_features(image_landmarks, width, height, world_landmarks=None):
                 body_lateral = lateral_axis / lateral_norm
                 forward_axis = np.cross(body_lateral, vertical_axis)
                 forward_norm = float(np.linalg.norm(forward_axis))
-                if forward_norm > 1e-8 and visibility(image_landmarks, 0) >= VISIBILITY_LIMIT:
+                if forward_norm > 1e-8 and visible(0):
                     forward_axis /= forward_norm
-                    # A cross product has either possible sign. Use the nose
-                    # direction to label the body's actual front side.
-                    nose_direction = point_xyz(world_landmarks, 0) - shoulder_center
+                    # A cross product has either possible sign, so the nose
+                    # labels the body's real front. The nose is measured from
+                    # the ears when they are visible (a larger, steadier
+                    # offset than nose-to-shoulders), and a offset too small to
+                    # trust leaves the direction unknown instead of random.
+                    ear_points = [point_xyz(world_landmarks, index)
+                                  for index in (7, 8) if visible(index)]
+                    reference = np.mean(ear_points, axis=0) if ear_points else shoulder_center
+                    nose_direction = point_xyz(world_landmarks, 0) - reference
                     nose_direction -= np.dot(nose_direction, vertical_axis) * vertical_axis
                     nose_direction -= np.dot(nose_direction, body_lateral) * body_lateral
-                    if np.linalg.norm(nose_direction) > 1e-8:
+                    if np.linalg.norm(nose_direction) >= MIN_NOSE_FORWARD_M:
                         if np.dot(nose_direction, forward_axis) < 0.0:
                             forward_axis *= -1.0
                         body_forward = forward_axis
@@ -251,6 +368,11 @@ def arm_frame_features(image_landmarks, width, height, world_landmarks=None):
         torso_length = float(np.linalg.norm(shoulder - hip))
         raise_angle = joint_angle(hip, shoulder, elbow)
         elbow_angle = joint_angle(shoulder, elbow, wrist)
+        # Degenerate geometry (overlapping landmarks) yields NaN angles. Treat
+        # the arm as untracked rather than letting NaN poison the baseline.
+        if not (np.isfinite(raise_angle) and np.isfinite(elbow_angle)):
+            arms[side] = None
+            continue
 
         # Azimuth of the upper arm in the body's horizontal plane: 0 degrees
         # is out to the side; signed positive angles point toward the body front.
@@ -270,7 +392,7 @@ def arm_frame_features(image_landmarks, width, height, world_landmarks=None):
                 ))
 
         ear_gap = float("nan")
-        if visibility(image_landmarks, ids["ear"]) >= VISIBILITY_LIMIT:
+        if visible(ids["ear"]):
             ear_gap = distance_ratio(point(ids["ear"]), shoulder, torso_length)
 
         wrist_height = float((shoulder[1] - wrist[1]) / max(torso_length, 1e-8))
@@ -284,31 +406,39 @@ def arm_frame_features(image_landmarks, width, height, world_landmarks=None):
             "confidence": float(confidence),
         }
 
-    # Use the visible shoulder/hip pairs to estimate torso tilt. In a front
-    # view this is lateral lean; a single camera cannot reliably infer every
-    # forward/backward torso movement.
-    shoulder_ids = [11, 12]
-    hip_ids = [23, 24]
-    visible_shoulders = [point(i) for i in shoulder_ids if visibility(image_landmarks, i) >= VISIBILITY_LIMIT]
-    visible_hips = [point(i) for i in hip_ids if visibility(image_landmarks, i) >= VISIBILITY_LIMIT]
+    # Torso direction. When all four torso landmarks are visible the shoulder
+    # and hip centers are used; otherwise one same-side shoulder-hip pair is
+    # used. Mixing a shoulder from one side with a hip from the other would
+    # tilt the vector by roughly the shoulder width and fake a large lean.
+    # Shoulders are wider than hips, so a one-sided vector is tilted by a fixed
+    # amount compared with the midline vector. The mode is recorded so vectors
+    # from different modes are never compared with each other.
+    trunk_vector = None
+    trunk_mode = None
+    if all(visible(index) for index in torso_ids):
+        trunk_vector = (point(11) + point(12)) / 2.0 - (point(23) + point(24)) / 2.0
+        trunk_mode = "both"
+    else:
+        for name, shoulder_id, hip_id in (("left", 11, 23), ("right", 12, 24)):
+            if visible(shoulder_id) and visible(hip_id):
+                trunk_vector = point(shoulder_id) - point(hip_id)
+                trunk_mode = name
+                break
     trunk_lean = float("nan")
-    torso_length = float("nan")
-    if visible_shoulders and visible_hips:
-        shoulder_center = np.mean(visible_shoulders, axis=0)
-        hip_center = np.mean(visible_hips, axis=0)
-        torso_vector = shoulder_center - hip_center
-        torso_length = float(np.linalg.norm(torso_vector))
+    trunk_unit = None
+    if trunk_vector is not None:
+        torso_length = float(np.linalg.norm(trunk_vector))
         if torso_length > 1e-8:
+            trunk_unit = trunk_vector / torso_length
             if use_world:
                 vertical_up = np.array([0.0, -1.0, 0.0])
                 trunk_lean = float(np.degrees(np.arccos(np.clip(
-                    np.dot(torso_vector / torso_length, vertical_up), -1.0, 1.0))))
+                    np.dot(trunk_unit, vertical_up), -1.0, 1.0))))
             else:
-                trunk_lean = float(np.degrees(np.arctan2(abs(torso_vector[0]), abs(torso_vector[1]))))
+                trunk_lean = float(np.degrees(np.arctan2(abs(trunk_vector[0]), abs(trunk_vector[1]))))
 
     shoulder_width_ratio = float("nan")
-    if min(visibility(image_landmarks, 11), visibility(image_landmarks, 12),
-           visibility(image_landmarks, 23), visibility(image_landmarks, 24)) >= VISIBILITY_LIMIT:
+    if all(visible(index) for index in torso_ids):
         left_shoulder = point_xy(image_landmarks, 11, width, height)
         right_shoulder = point_xy(image_landmarks, 12, width, height)
         shoulder_width_px = np.linalg.norm(left_shoulder - right_shoulder)
@@ -323,6 +453,8 @@ def arm_frame_features(image_landmarks, width, height, world_landmarks=None):
     return {
         "arms": arms,
         "trunk_lean_deg": trunk_lean,
+        "trunk_vec": trunk_unit,
+        "trunk_mode": trunk_mode if trunk_unit is not None else None,
         "shoulder_width_ratio": shoulder_width_ratio,
         "time_s": 0.0,
         "frame": 0,
@@ -331,7 +463,7 @@ def arm_frame_features(image_landmarks, width, height, world_landmarks=None):
 
 def make_smoother():
     """Create short rolling histories for each tracked arm and trunk feature."""
-    return {
+    history = {
         side: {
             "raise_angle_deg": deque(maxlen=SMOOTH_WINDOW),
             "arm_plane_angle_deg": deque(maxlen=SMOOTH_WINDOW),
@@ -341,27 +473,81 @@ def make_smoother():
             "wrist_above_shoulder_ratio": deque(maxlen=SMOOTH_WINDOW),
         }
         for side in SIDE_IDS
-    } | {"trunk_lean_deg": deque(maxlen=SMOOTH_WINDOW)}
+    }
+    history["trunk_lean_deg"] = deque(maxlen=SMOOTH_WINDOW)
+    history["shoulder_width_ratio"] = deque(maxlen=SMOOTH_WINDOW)
+    history["trunk_vec"] = deque(maxlen=SMOOTH_WINDOW)
+    history["trunk_mode"] = None
+    history["last_time_s"] = None
+    return history
+
+
+def clear_smoother(history):
+    """Forget every rolling history (used after a tracking gap)."""
+    for key, value in history.items():
+        if key in SIDE_IDS:
+            for values in value.values():
+                values.clear()
+        elif isinstance(value, deque):
+            value.clear()
+    history["trunk_mode"] = None
+
+
+def rolling_median(values, value):
+    """Rolling median of valid values. A missing value ages the window out
+    instead of repeating stale data indefinitely."""
+    if finite(value):
+        values.append(float(value))
+    elif values:
+        values.popleft()
+    return float(np.median(values)) if values else float("nan")
+
+
+def smooth_direction(values, vector):
+    """Component-wise rolling median of unit direction vectors, renormalized."""
+    if vector is not None and np.all(np.isfinite(vector)):
+        vector = np.asarray(vector, dtype=np.float64)
+        if values and values[-1].shape != vector.shape:
+            values.clear()
+        values.append(vector)
+    elif values:
+        values.popleft()
+    if not values:
+        return None
+    centre = np.median(np.array(values), axis=0)
+    norm = float(np.linalg.norm(centre))
+    return centre / norm if norm > 1e-8 else None
 
 
 def smooth_row(row, history):
     """Apply a rolling median to valid values while preserving unavailable data."""
+    now = row.get("time_s", 0.0)
+    last_time = history.get("last_time_s")
+    if last_time is not None and now - last_time > SMOOTH_GAP_RESET_SECONDS:
+        clear_smoother(history)
+    history["last_time_s"] = now
+
     for side in SIDE_IDS:
         arm = row["arms"].get(side)
         if arm is None:
+            for values in history[side].values():
+                if values:
+                    values.popleft()
             continue
         for key, values in history[side].items():
-            value = arm[key]
-            if np.isfinite(value):
-                values.append(float(value))
-            if values:
-                arm[key] = float(np.median(values))
+            arm[key] = rolling_median(values, arm[key])
 
-    trunk = row["trunk_lean_deg"]
-    if np.isfinite(trunk):
-        history["trunk_lean_deg"].append(float(trunk))
-    if history["trunk_lean_deg"]:
-        row["trunk_lean_deg"] = float(np.median(history["trunk_lean_deg"]))
+    row["trunk_lean_deg"] = rolling_median(history["trunk_lean_deg"], row["trunk_lean_deg"])
+    row["shoulder_width_ratio"] = rolling_median(
+        history["shoulder_width_ratio"], row["shoulder_width_ratio"]
+    )
+    mode = row.get("trunk_mode")
+    if history.get("trunk_mode") != mode:
+        history["trunk_vec"].clear()
+        history["trunk_mode"] = mode
+    row["trunk_vec"] = smooth_direction(history["trunk_vec"], row.get("trunk_vec"))
+    if row["trunk_vec"] is None:
+        row["trunk_mode"] = None
     return row
 
 
@@ -390,11 +576,13 @@ def new_calibration(active_sides):
     return {
         "samples": {side: {"raise": [], "elbow": [], "shrug": []} for side in active_sides},
         "trunk": [],
+        "trunk_vecs": [],
     }
 
 
 def collect_calibration(row, active_sides, state):
     """Collect stable arms-down samples and return a personal baseline when ready."""
+    trunk_vecs = state.setdefault("trunk_vecs", [])
     if any(row["arms"].get(side) is None for side in active_sides):
         return None, "Keep the selected arms, shoulders, wrists, and hips visible."
     if any(row["arms"][side]["raise_angle_deg"] > CALIBRATION_MAX_RAISE_DEG
@@ -403,6 +591,7 @@ def collect_calibration(row, active_sides, state):
             for values in state["samples"][side].values():
                 values.clear()
         state["trunk"].clear()
+        trunk_vecs.clear()
         return None, "Stand tall and hold your arms relaxed by your sides to calibrate."
 
     for side in active_sides:
@@ -417,6 +606,14 @@ def collect_calibration(row, active_sides, state):
     if np.isfinite(row["trunk_lean_deg"]):
         state["trunk"].append(row["trunk_lean_deg"])
         del state["trunk"][:-CALIBRATION_FRAMES]
+    vector = row.get("trunk_vec")
+    if vector is not None:
+        mode = row.get("trunk_mode")
+        if state.get("trunk_mode") != mode or (trunk_vecs and trunk_vecs[-1].shape != vector.shape):
+            trunk_vecs.clear()
+            state["trunk_mode"] = mode
+        trunk_vecs.append(vector)
+        del trunk_vecs[:-CALIBRATION_FRAMES]
 
     count = min(len(state["samples"][side]["raise"]) for side in active_sides)
     if count < CALIBRATION_FRAMES:
@@ -426,7 +623,8 @@ def collect_calibration(row, active_sides, state):
         np.ptp(state["samples"][side][key]) > CALIBRATION_MAX_SPREAD_DEG
         for side in active_sides for key in ("raise", "elbow")
     )
-    if unstable:
+    trunk_swing = max_pairwise_angle(trunk_vecs)
+    if unstable or (np.isfinite(trunk_swing) and trunk_swing > CALIBRATION_MAX_SPREAD_DEG):
         return None, "Hold your starting pose steady; the measured angles are still changing."
 
     baseline = {
@@ -443,6 +641,14 @@ def collect_calibration(row, active_sides, state):
     baseline["trunk_lean_deg"] = (
         float(np.median(state["trunk"])) if state["trunk"] else float("nan")
     )
+    baseline["trunk_vec"] = None
+    baseline["trunk_mode"] = None
+    if trunk_vecs:
+        mean_vector = np.mean(np.array(trunk_vecs), axis=0)
+        mean_norm = float(np.linalg.norm(mean_vector))
+        if mean_norm > 1e-8:
+            baseline["trunk_vec"] = mean_vector / mean_norm
+            baseline["trunk_mode"] = state.get("trunk_mode")
     return baseline, "Calibration complete. Raise both arms smoothly toward shoulder height."
 
 
@@ -465,6 +671,8 @@ def make_scoring_row(row, active_sides, baseline, row_style):
     result = {
         "frame": row["frame"], "time_s": row["time_s"],
         "trunk_lean_deg": row["trunk_lean_deg"],
+        "trunk_vec": row.get("trunk_vec"),
+        "trunk_mode": row.get("trunk_mode"),
         "confidence": min(row["arms"][side]["confidence"] for side in active_sides),
         "arms": {},
     }
@@ -530,6 +738,12 @@ def segment_step(state, row, now):
     samples = state["rep_samples"]
 
     if state["phase"] == "bottom":
+        # After an abandoned rep the arm may still be up. Wait for it to come
+        # back down instead of starting phantom reps from the parked position.
+        if state.get("await_rest"):
+            if signal <= RETURN_TOL_DEG:
+                state["await_rest"] = False
+            return None
         # Keep only a short idle buffer so the rep does not include a long setup.
         samples.append(row)
         cutoff = now - PREP_WINDOW_SECONDS
@@ -542,8 +756,26 @@ def segment_step(state, row, now):
             state["rep_samples"] = samples
         return None
 
+    # Do not let "time held at target" accumulate across a tracking gap: the
+    # arm was not observed during it.
+    if samples and now - samples[-1]["time_s"] > SMOOTH_GAP_RESET_SECONDS:
+        for side in state["active_sides"]:
+            if not state["target_reached"][side]:
+                state["target_since"][side] = None
+
     samples.append(row)
     state["top_signal"] = max(state["top_signal"], signal)
+
+    # A rep that never finishes (arm parked mid-air, user walked away) must not
+    # grow without bound or swallow the next real rep.
+    if now - state["rep_started_at"] > ABANDON_TIMEOUT_SECONDS:
+        if state["top_signal"] >= MIN_REP_ROM_DEG:
+            attempt = close_segment(state, samples, "timeout")
+        else:
+            reset_segmenter(state)
+            attempt = None
+        state["await_rest"] = True
+        return attempt
 
     for side in state["active_sides"]:
         raise_delta = row["arms"][side]["raise_delta_deg"]
@@ -560,15 +792,23 @@ def segment_step(state, row, now):
         row["arms"][side]["raise_delta_deg"] <= RETURN_TOL_DEG
         for side in state["active_sides"]
     )
+    # START_MOVEMENT_DEG is lower than RETURN_TOL_DEG, so a rep that has only
+    # just started is already "at the bottom" by angle alone. Requiring a real
+    # reversal from the peak stops the first frames after the start from being
+    # mistaken for a finished rep (which used to wipe the rep's early samples).
+    reversed_from_top = state["top_signal"] - signal >= REVERSAL_DEG
 
     if state["phase"] == "raising":
-        if all_targets_reached and signal <= state["top_signal"] - REVERSAL_DEG:
+        if all_targets_reached and reversed_from_top:
             state["phase"] = "lowering"
             state["lowering_started_at"] = now
-        elif returned_to_bottom:
+        elif returned_to_bottom and reversed_from_top:
             if state["top_signal"] >= MIN_REP_ROM_DEG:
                 reason = "completed" if all_targets_reached else "target_not_reached"
                 return close_segment(state, samples, reason)
+            reset_segmenter(state)
+        elif state["top_signal"] < MIN_REP_ROM_DEG and signal <= START_MOVEMENT_DEG / 2.0:
+            # A small twitch that settled back to rest: forget it.
             reset_segmenter(state)
 
     elif state["phase"] == "lowering" and returned_to_bottom:
@@ -595,8 +835,13 @@ def score_rep(attempt, camera_view, row_style, active_sides, baseline):
     }
     weakest_peak = min(peak_by_side.values())
     all_targets_reached = all(target_reached.get(side, False) for side in active_sides)
+    timed_out = attempt.get("reason") == "timeout"
+
     # Ignore direction near the bottom, where the horizontal arm projection is
-    # too small to distinguish a forward raise from a side raise reliably.
+    # too small to distinguish a forward raise from a side raise reliably. The
+    # signed forward angle is averaged over ALL elevated frames (arm behind the
+    # side plane counts as "no forward drift"), so a handful of noisy frames
+    # cannot decide the verdict and a clean side raise still earns the rule.
     direction_by_side = {}
     for side in active_sides:
         elevated_directions = [
@@ -604,35 +849,45 @@ def score_rep(attempt, camera_view, row_style, active_sides, baseline):
             for sample in samples
             if sample["arms"][side]["raise_delta_deg"] >= MIN_DIRECTION_CHECK_RAISE_DEG
             and np.isfinite(sample["arms"][side]["arm_forward_angle_deg"])
-            and sample["arms"][side]["arm_forward_angle_deg"] > 0.0
         ]
-        if elevated_directions:
+        if len(elevated_directions) >= MIN_DIRECTION_SAMPLES:
             direction_by_side[side] = float(np.median(elevated_directions))
-    forward_deviation = max(direction_by_side.values()) if direction_by_side else float("nan")
-    if not all_targets_reached:
-        missing = max(0.0, TARGET_RAISE_DEG - weakest_peak)
-        correction = (
-            "Your arm is moving forward; guide it out to your side. "
-            if np.isfinite(forward_deviation) and forward_deviation > MAX_FORWARD_DEVIATION_DEG
-            else ""
-        )
+    forward_deviation = (
+        max(0.0, max(direction_by_side.values())) if direction_by_side else float("nan")
+    )
+
+    def partial_features():
+        return {
+            "peak_raise_deg": round(weakest_peak, 1),
+            "forward_deviation_deg": (
+                round(forward_deviation, 1) if np.isfinite(forward_deviation) else None
+            ),
+            "left_peak_raise_deg": round(peak_by_side.get("left", float("nan")), 1),
+            "right_peak_raise_deg": round(peak_by_side.get("right", float("nan")), 1),
+            "duration_seconds": round(attempt["rep_duration"], 2),
+        }
+
+    if timed_out or not all_targets_reached:
+        if timed_out:
+            message = ("Not counted: the repetition took too long. Raise and lower "
+                       "in one continuous, controlled movement.")
+        else:
+            missing = max(0.0, TARGET_RAISE_DEG - weakest_peak)
+            correction = (
+                "Your arm is moving forward; guide it out to your side. "
+                if np.isfinite(forward_deviation) and forward_deviation > MAX_FORWARD_DEVIATION_DEG
+                else ""
+            )
+            message = (
+                correction + f"Not counted: raise the lower arm about {missing:.0f}° farther, "
+                "within a comfortable range, then lower with control."
+            )
         return {
             "accepted": False,
             "score": None,
-            "comments": [
-                correction + f"Not counted: raise the lower arm about {missing:.0f}° farther, "
-                "within a comfortable range, then lower with control."
-            ],
+            "comments": [message],
             "rule_scores": {},
-            "features": {
-                "peak_raise_deg": round(weakest_peak, 1),
-                "forward_deviation_deg": (
-                    round(forward_deviation, 1) if np.isfinite(forward_deviation) else None
-                ),
-                "left_peak_raise_deg": round(peak_by_side.get("left", float("nan")), 1),
-                "right_peak_raise_deg": round(peak_by_side.get("right", float("nan")), 1),
-                "duration_seconds": round(attempt["rep_duration"], 2),
-            },
+            "features": partial_features(),
         }
 
     scores = []
@@ -642,8 +897,12 @@ def score_rep(attempt, camera_view, row_style, active_sides, baseline):
             scores.append({"name": name, "score": clip01(value),
                            "weight": float(weight), "comment": comment})
 
+    # A rep only reaches this point after both arms held TARGET_RAISE_DEG, so
+    # the range score is always 1.0 here. It is still reported, but carries no
+    # weight: with a weight it handed every rep a fixed bonus that inflated
+    # all final scores regardless of form.
     range_score = clip01(weakest_peak / max(TARGET_RAISE_DEG, 1.0))
-    add_rule("raise_range", range_score, 0.22,
+    add_rule("raise_range", range_score, 0.0,
              "Raise both arms toward the configured shoulder-height target.")
 
     direction_score = band_score(
@@ -652,9 +911,14 @@ def score_rep(attempt, camera_view, row_style, active_sides, baseline):
     add_rule("arm_direction", direction_score, 0.15,
              "Move your arm out to your side, not forward in front of your body.")
 
-    torso_values = [sample["trunk_lean_deg"] for sample in samples
-                    if np.isfinite(sample["trunk_lean_deg"])]
-    torso_sway = float(np.ptp(torso_values)) if len(torso_values) >= 2 else float("nan")
+    # Torso sway is the widest swing of the torso direction during the rep.
+    # Using direction vectors (not an unsigned angle from vertical) means a
+    # lean to the left followed by a lean to the right is counted in full.
+    torso_sway = trunk_swing_by_mode(samples)
+    if not np.isfinite(torso_sway):
+        torso_values = [sample["trunk_lean_deg"] for sample in samples
+                        if np.isfinite(sample["trunk_lean_deg"])]
+        torso_sway = float(np.ptp(torso_values)) if len(torso_values) >= 2 else float("nan")
     torso_score = band_score(torso_sway, TORSO_SWAY_FULL_DEG, TORSO_SWAY_ZERO_DEG)
     if camera_view in {"front", "diagonal"}:
         add_rule("torso_stability", torso_score, 0.18,
@@ -707,16 +971,7 @@ def score_rep(attempt, camera_view, row_style, active_sides, baseline):
     add_rule("controlled_lowering", lowering_score, 0.10,
              "Lower your arms smoothly instead of dropping them quickly.")
 
-    timed_speeds = []
-    for previous, current in zip(samples, samples[1:]):
-        dt = current["time_s"] - previous["time_s"]
-        if dt <= 1e-5:
-            continue
-        for side in active_sides:
-            delta = abs(current["arms"][side]["raise_delta_deg"]
-                        - previous["arms"][side]["raise_delta_deg"])
-            timed_speeds.append(delta / dt)
-    peak_speed = max(timed_speeds) if timed_speeds else float("nan")
+    peak_speed = peak_angular_speed(samples, active_sides)
     smooth_score = (clip01(1.0 - max(0.0, peak_speed - MAX_ANGULAR_SPEED_DEG_S)
                            / MAX_ANGULAR_SPEED_DEG_S)
                     if np.isfinite(peak_speed) else float("nan"))
@@ -727,6 +982,10 @@ def score_rep(attempt, camera_view, row_style, active_sides, baseline):
     if total_weight <= 0:
         return None
     form_score = 100.0 * sum(rule["score"] * rule["weight"] for rule in scores) / total_weight
+    critical_scores = [rule["score"] for rule in scores if rule["name"] in CRITICAL_RULES]
+    if critical_scores:
+        cap = 100.0 * (CRITICAL_CAP_BASE + (1.0 - CRITICAL_CAP_BASE) * min(critical_scores))
+        form_score = min(form_score, cap)
 
     comments = [rule["comment"] for rule in scores if rule["score"] < COMMENT_BELOW_SCORE]
     if attempt["rep_duration"] < MIN_REP_DURATION:
@@ -768,9 +1027,19 @@ def live_feedback(row, active_sides, baseline, phase):
                     and np.isfinite(direction)
                     and direction > MAX_FORWARD_DEVIATION_DEG):
                 return "Your arm is moving forward; guide it out to your side."
-        if np.isfinite(row["trunk_lean_deg"]) and np.isfinite(baseline["trunk_lean_deg"]):
-            if abs(row["trunk_lean_deg"] - baseline["trunk_lean_deg"]) > MAX_TORSO_SWAY_DEG:
-                return "Keep your torso still; avoid leaning to lift the arms."
+
+        # Compare the torso direction with the calibrated posture. A signed
+        # direction catches a lean to either side; an unsigned angle from
+        # vertical misses a swing across the starting lean.
+        trunk_shift = float("nan")
+        if (row.get("trunk_vec") is not None and baseline.get("trunk_vec") is not None
+                and row.get("trunk_mode") == baseline.get("trunk_mode")):
+            trunk_shift = angle_between(row["trunk_vec"], baseline["trunk_vec"])
+        elif finite(row["trunk_lean_deg"]) and finite(baseline.get("trunk_lean_deg")):
+            trunk_shift = abs(row["trunk_lean_deg"] - baseline["trunk_lean_deg"])
+        if np.isfinite(trunk_shift) and trunk_shift > MAX_TORSO_SWAY_DEG:
+            return "Keep your torso still; avoid leaning to lift the arms."
+
         for side in active_sides:
             arm = row["arms"][side]
             if np.isfinite(arm["shrug_delta_ratio"]) and arm["shrug_delta_ratio"] > MAX_SHRUG_RATIO:
@@ -836,15 +1105,15 @@ def wrap_text(text, max_chars=78):
 def draw_dashboard(frame, result):
     """Render phase, count, reversible progress, measurements, and correction cue."""
     overlay = frame.copy()
-    cv2.rectangle(overlay, (0, 0), (frame.shape[1], 190), BG, -1)
+    cv2.rectangle(overlay, (0, 0), (frame.shape[1], 150), BG, -1)
     cv2.addWeighted(overlay, 0.90, frame, 0.10, 0, frame)
-    cv2.putText(frame, "FITVISION | LATERAL RAISE COACH", (18, 34),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.72, WHITE, 2, cv2.LINE_AA)
+    cv2.putText(frame, "FITVISION | LATERAL RAISE COACH", (18, 25),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.62, WHITE, 2, cv2.LINE_AA)
     cv2.putText(frame, f"Phase: {result['phase']}   Reps: {result['reps']}   Incomplete: {result['incomplete']}",
-                (18, 66), cv2.FONT_HERSHEY_SIMPLEX, 0.55, CYAN, 1, cv2.LINE_AA)
-    cv2.putText(frame, f"Rep progress: {result['progress']}%", (18, 99),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.52, WHITE, 1, cv2.LINE_AA)
-    draw_progress(frame, 215, 86, min(320, frame.shape[1] - 240), result["progress"])
+                (18, 49), cv2.FONT_HERSHEY_SIMPLEX, 0.48, CYAN, 1, cv2.LINE_AA)
+    cv2.putText(frame, f"Rep progress: {result['progress']}%", (18, 74),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.46, WHITE, 1, cv2.LINE_AA)
+    draw_progress(frame, 215, 61, min(320, frame.shape[1] - 240), result["progress"])
 
     angle_text = "   ".join(
         f"{side[0].upper()} raise {value:.0f}"
@@ -854,18 +1123,18 @@ def draw_dashboard(frame, result):
         for side, value in result["raise_angles"].items()
         if value is not None and np.isfinite(value)
     )
-    cv2.putText(frame, angle_text or "Raise angles: not available", (18, 128),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.48, WHITE, 1, cv2.LINE_AA)
+    cv2.putText(frame, angle_text or "Raise angles: not available", (18, 98),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.43, WHITE, 1, cv2.LINE_AA)
 
     status_color = GREEN if result["last_score"] is not None and result["last_score"] >= ALERT_THRESHOLD else YELLOW
     for index, line in enumerate(wrap_text(result["feedback"], 92)[:2]):
-        cv2.putText(frame, line, (18, 159 + index * 21), cv2.FONT_HERSHEY_SIMPLEX,
-                    0.48, status_color, 1, cv2.LINE_AA)
+        cv2.putText(frame, line, (18, 120 + index * 15), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.40, status_color, 1, cv2.LINE_AA)
 
     if result["last_score"] is not None:
         score_text = f"Last rep: {result['last_score']:.0f}% (rule-based form score)"
-        cv2.putText(frame, score_text, (frame.shape[1] - 350, 34),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.48, status_color, 1, cv2.LINE_AA)
+        cv2.putText(frame, score_text, (frame.shape[1] - 350, 25),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.42, status_color, 1, cv2.LINE_AA)
     cv2.putText(frame, "Q: stop", (frame.shape[1] - 90, frame.shape[0] - 18),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.48, MUTED, 1, cv2.LINE_AA)
     return frame
@@ -1180,3 +1449,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

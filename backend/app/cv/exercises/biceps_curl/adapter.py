@@ -15,12 +15,14 @@ class BicepsCurlAdapter(BaseAdapter):
     }
 
     def run_native(self, video_path: Path, options: dict[str, str]) -> dict[str, Any]:
-        from app.cv.runner import headless
+        from app.cv.runner import headless, video_answers
 
         # legacy.py does all its work at module level, so it is executed, not imported.
-        with headless({"Input source": "video", "Video file path": str(video_path),
-                       "Camera view": options["view"], "Curl style": options["style"],
-                       "Arm to score": options["arm"]}):
+        answers = video_answers(video_path, options, {
+            "Camera view": "view", "Curl style": "style", "Arm to score": "arm",
+        })
+        with headless(answers):
             script = runpy.run_path(str(Path(__file__).with_name("legacy.py")), run_name="__main__")
         return {"reps": script["rep_results"],
                 "details": {"rejected_attempts": script["rejected_reps"]}}
+

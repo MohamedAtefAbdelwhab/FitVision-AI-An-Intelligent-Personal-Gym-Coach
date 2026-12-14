@@ -69,29 +69,18 @@ const exerciseArtSources = [
   { id: 'lateral-raises', frames: ['start', 'end'] },
   { id: 'dumbbell-shoulder-press', frames: ['start', 'end'] },
   { id: 'dumbbell-row', frames: ['start', 'end'] },
-  { id: 'overhead-triceps-extension', frames: ['start', 'end'] },
+  { id: 'tricep-pushdowns', frames: ['start', 'end'] },
   { id: 'push-up', frames: ['start', 'end'] },
 ];
 const exerciseArtRoot = 'https://raw.githubusercontent.com/MarvinNazari/exercise-images/2786aefa4b36a08faeca8114e0d1eb0af3ef6732/images';
 export function ExerciseArt({ index }: { index: number }) {
   const [failed, setFailed] = useState(false);
   const id = useId();
-  if (index === 5) return <svg aria-hidden="true" viewBox="0 0 420 200" className="h-full w-full bg-gradient-to-br from-[#12111b] via-[#17121f] to-[#100e18]" fill="none">
-    <defs><linearGradient id="pushdown-accent" x1="0" y1="0" x2="1" y2="1"><stop stopColor="#74d5ff" /><stop offset="1" stopColor="#bd83ff" /></linearGradient></defs>
-    {[0, 1].map((panelIndex) => { const x = panelIndex * 210; const wristY = panelIndex === 0 ? 100 : 145; return <g key={panelIndex} transform={`translate(${x} 0)`}>
-      {panelIndex === 1 && <path d="M0 0v200" stroke="white" strokeOpacity=".16" />}
-      <path d="M25 20h18v160H25zm0 18h32M17 180h35" stroke="#71717f" strokeWidth="5" strokeLinecap="round" />
-      <circle cx="59" cy="38" r="8" stroke="#9ca3af" strokeWidth="4" /><path d={`M59 38L109 ${wristY - 12}M98 ${wristY - 12}h22m-11 0v10`} stroke="url(#pushdown-accent)" strokeWidth="3" strokeLinecap="round" />
-      <circle cx="143" cy="47" r="13" fill="#b9c2cf" /><path d="M137 62l-10 53 13 33 10-33-9-53m-5 14-22 15-14 0m33-15 17 14 7 14m-17 3-2 28-4 35m8-63 12 27 7 36" stroke="url(#pushdown-accent)" strokeWidth="9" strokeLinecap="round" strokeLinejoin="round" />
-      <path d={`M117 93L108 ${wristY}`} stroke="#d6b9ff" strokeWidth="6" strokeLinecap="round" /><path d={`M99 ${wristY}h19`} stroke="#f1f5f9" strokeWidth="5" strokeLinecap="round" />
-      <text x="105" y="192" textAnchor="middle" fill="#ddd1ed" fontSize="11" fontFamily="sans-serif">{panelIndex === 0 ? 'START · ELBOWS BENT' : 'FINISH · PRESS DOWN'}</text>
-    </g>; })}
-  </svg>;
   const source = exerciseArtSources[index] ?? exerciseArtSources[0];
   if (!failed) return <div aria-hidden="true" className={`relative grid h-full w-full ${source.frames.length === 1 ? 'grid-cols-1' : 'grid-cols-2'} overflow-hidden bg-gradient-to-br from-[#12111b] via-[#17121f] to-[#100e18]`}>
     <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_50%_60%,#8f45db38,transparent_68%)]" />
     {source.frames.map((frame, frameIndex) => <div key={frame} className={`relative min-w-0 overflow-hidden ${frameIndex > 0 ? 'border-l border-white/10' : ''}`}>
-      <img loading="lazy" src={source.id === 'overhead-triceps-extension' ? `/triceps-${frame === 'start' ? 'start' : 'finish'}-styled.png` : `${exerciseArtRoot}/${source.id}/${frame}.webp`} alt="" className={`h-full w-full object-contain ${source.id === 'overhead-triceps-extension' ? '' : 'hue-rotate-[38deg] saturate-[1.12]'}`} onError={() => setFailed(true)} />
+      <img loading="lazy" src={`${exerciseArtRoot}/${source.id}/${frame}.webp`} alt="" className="h-full w-full object-contain hue-rotate-[38deg] saturate-[1.12]" onError={() => setFailed(true)} />
       <span className="absolute bottom-2 left-1/2 -translate-x-1/2 rounded-full border border-white/10 bg-black/55 px-2 py-0.5 text-[9px] font-semibold uppercase tracking-wider text-white/80">{source.frames.length === 1 ? 'Form guide' : frameIndex === 0 ? 'Start' : 'Finish'}</span>
     </div>)}
   </div>;

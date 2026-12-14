@@ -453,3 +453,4 @@ export function Settings({ profile, save, logout, avatar, demo = false }: { prof
   </form>{security && <Dialog title="Security settings" close={() => { setSecurity(false); requestAnimationFrame(() => securityButton.current?.focus()); }}><p className="text-muted">{demo ? 'This preview has no signed-in account.' : 'Your session is managed securely by FitVision. Password changes, Google linking, and active-session management are not available in the UI yet.'}</p></Dialog>}</>;
 }
 
+

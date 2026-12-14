@@ -24,6 +24,23 @@ live = False
 show = None
 
 
+def video_answers(
+    video_path: Path,
+    options: dict[str, str],
+    prompt_to_option: dict[str, str],
+) -> dict[str, str]:
+    """Build the same video-input answer map for each prompt-driven exercise."""
+    source_kind, source_value = input_source(video_path)
+    answers = {"Input source": source_kind, "Video file path": source_value}
+    answers.update({prompt: options[key] for prompt, key in prompt_to_option.items()})
+    return answers
+
+
+def input_source(video_path: Path, live_mode: bool = False) -> tuple[str, str]:
+    """Normalize video and webcam source values for legacy and native coaches."""
+    return ("webcam", "0") if live_mode else ("video", str(video_path))
+
+
 @contextmanager
 def headless(answers: dict[str, str]):
     """Answer prompts by their text and disable every window call."""
@@ -73,3 +90,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+

@@ -15,8 +15,9 @@ class TricepAdapter(BaseAdapter):
         from app.cv import runner
 
         # legacy.py reads its setup from module constants instead of asking.
-        legacy.SOURCE_KIND = "webcam" if runner.live else "video"
-        legacy.VIDEO_PATH = str(video_path)
+        legacy.SOURCE_KIND, source_value = runner.input_source(video_path, live_mode=runner.live)
+        legacy.VIDEO_PATH = source_value if not runner.live else None
+        legacy.CAMERA_INDEX = int(source_value) if runner.live else legacy.CAMERA_INDEX
         legacy.CAMERA_VIEW = options["view"]
         legacy.WORKING_SIDE = options["arm"]
 
@@ -31,3 +32,4 @@ class TricepAdapter(BaseAdapter):
         with runner.headless({}):
             legacy.run()
         return captured
+

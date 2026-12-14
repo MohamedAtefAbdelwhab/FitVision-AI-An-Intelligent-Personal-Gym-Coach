@@ -846,7 +846,7 @@ def draw_centered(frame, text, y, font_scale, color, thickness=2):
                 font_scale, color, thickness)
 
 
-HEADER_HEIGHT = 170
+HEADER_HEIGHT = 112
 MIN_CANVAS_WIDTH = 720
 MAX_VIDEO_W, MAX_VIDEO_H = 960, 640
 
@@ -871,14 +871,14 @@ def render(frame, camera_line, phase_line, status, status_color,
     x0 = (canvas_w - w) // 2
     canvas[HEADER_HEIGHT:, x0:x0 + w] = frame
 
-    cv2.putText(canvas, camera_line, (12, 26),
+    cv2.putText(canvas, camera_line, (12, 19),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 255, 255), 1)
-    cv2.putText(canvas, phase_line, (12, 50),
+    cv2.putText(canvas, phase_line, (12, 38),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.54, (255, 255, 255), 1)
-    draw_centered(canvas, status[:58], 96, 0.72, status_color, 2)
+    draw_centered(canvas, status[:58], 60, 0.62, status_color, 2)
     for idx, comment in enumerate(comments[:2]):
         text = ("FIX: " + comment)[:82] if comments_are_live else comment[:82]
-        draw_centered(canvas, text, 128 + idx * 23, 0.43, (0, 0, 255),
+        draw_centered(canvas, text, 82 + idx * 16, 0.38, (0, 0, 255),
                       2 if comments_are_live else 1)
     return canvas
 
@@ -1252,3 +1252,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
